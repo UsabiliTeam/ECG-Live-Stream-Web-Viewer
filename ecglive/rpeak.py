@@ -11,8 +11,10 @@ Method (Pan-Tompkins family, simplified):
     1. band-pass around config.RPEAK_BAND_HZ (two biquads) -> QRS energy; removes baseline wander and most of the T wave
     2. absolute first difference, moving-window integration over config.RPEAK_MWI_S -> one hump per QRS
     3. a hump that crosses an adaptive threshold (config.RPEAK_THRESHOLD x running hump height) after the refractory time
-       is a QRS; the threshold halves while a beat is overdue (missed small beat), and the hump height halves after
-       config.RPEAK_LOST_S without any QRS (recovers from a learning phase spoilt by an artefact); a hump within
+       is a QRS; the threshold halves while a beat is overdue (missed small beat). After config.RPEAK_LOST_S without any QRS
+       the hump height is corrected: if the integrator never fell below the threshold in that time, the level has sunk under the
+       signal (e.g. halved through a stretch of bad contact) and detection could never re-arm: it is set to the largest hump of
+       that time; otherwise it is halved (level spoilt by an artefact, or a weaker signal); a hump within
        config.RPEAK_TWAVE_S of the last QRS and flatter than config.RPEAK_TWAVE_FRAC of it is a T wave, not a QRS
     4. the R peak is the extreme of the raw signal near the crossing, in the polarity the R waves have in this recording
        (learned in the first config.RPEAK_LEARN_S; chest straps worn upside down give negative R waves)
@@ -63,7 +65,7 @@ class RPeakDetector:
         self.prev_bp = 0.0
         self.energy = deque(maxlen=self.mwi_n)
         self.energy_sum = 0.0
-        keep = self.before + self.after + self.learn_n + 4
+        keep = max(self.before + self.after + self.learn_n, self.lost_n) + 4
         self.raw = deque(maxlen=keep)        # (index, raw value)
         self.mwi = deque(maxlen=keep)        # (index, mwi value)
         self.level = None                    # running height of QRS humps
@@ -105,8 +107,11 @@ class RPeakDetector:
             return None
         if self.level is None:
             self._learn()
-        if n - self.last_event > self.lost_n:          # nothing found for a while (level learned on an artefact?): lower it
-            self.level *= 0.5
+        if n - self.last_event > self.lost_n:          # nothing found for a while: correct the level (see Method, step 3)
+            if self.armed or self.pending is not None:
+                self.level *= 0.5
+            else:                                      # stuck above the threshold the whole time
+                self.level = max(v for i, v in self.mwi if i > n - self.lost_n)
             self.last_event = n
         thr = config.RPEAK_THRESHOLD * self.level
         if self.last_r is not None and self.rr_avg is not None and n - self.last_r > config.RPEAK_OVERDUE * self.rr_avg:

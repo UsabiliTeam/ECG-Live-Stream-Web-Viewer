@@ -96,6 +96,17 @@ class RPeakTest(unittest.TestCase):
         pop = [v + 12000 * (math.exp(-((k / FS - 20.5) ** 2) / 2e-4) - math.exp(-((k / FS - 20.52) ** 2) / 2e-4)) for k, v in enumerate(x)]
         self.assertEqual(match(detect(pop), beats, 21, 59)[:2], (0, 0))
 
+    def test_regression_recovers_after_long_bad_contact(self):
+        # Real case (loose strap on a very slim person): QRS lost for a while, only small noise. The lost-signal decay halved the hump
+        # level below the noise floor; the integrator then never fell below the threshold, so detection never re-armed and stayed
+        # silent for good, although the ECG was clean again.
+        x, beats = sim_signal(90)
+        rnd = random.Random(3)
+        for k in range(round(20 * FS), round(50 * FS)):          # 30 s of bad contact: no ECG, 30 µV noise
+            x[k] = rnd.gauss(0, 30)
+        missed, extra, _ = match(detect(x), beats, 55, 89)
+        self.assertEqual((missed, extra), (0, 0))
+
     def test_gap_restarts_with_learning(self):
         x, _ = sim_signal(30)
         det = RPeakDetector(FS)

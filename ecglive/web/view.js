@@ -21,7 +21,7 @@ const MIN_GRID_PX = 6;        // narrowest spacing (CSS px) of the fine ECG grid
 const MIN_SPAN_UV = 1200;     // ECG autoscale never zooms in further than this (keeps noise from filling the panel)
 const MIN_SPAN_RR_MS = 150;   // tachogram autoscale minimum span
 const EASE_PER_S = 3;         // autoscale follow speed
-const BPM_STALE_S = 4;        // no beat for this long: the bpm display shows a dash
+const STALE_S = 4;            // no beat for this long: current values (bpm, RR, RMSSD) are not shown
 const PANEL_NAMES = ["ecg", "tacho", "rmssd", "bpm"];
 const PRESET_ALL = ["ecg", "tacho", "rmssd"];       // /<who>/all, with R peaks
 const WINDOWS = {             // option: [default, min, max] in seconds (label: i18n window.<option>)
@@ -88,11 +88,17 @@ function lastBeat(beats, p, pred = () => true) {
   return null;
 }
 
-// Heart rate to show for a strap now: from the last beat on screen, '' when stale or not streaming.
+// The strap's last beat on screen that satisfies pred, if it is recent (STALE_S) and the strap streams; else null.
+function currentBeat(st, pred) {
+  if (st.p === null || !st.info || st.info.state !== "streaming") return null;
+  const b = lastBeat(st.beats, st.p, pred);
+  return b && (st.p - b.i) / st.buf.fs < STALE_S ? b : null;
+}
+
+// Heart rate to show for a strap now ('' when there is none).
 function bpmNow(st) {
-  if (st.p === null || !st.info || st.info.state !== "streaming") return "";
-  const b = lastBeat(st.beats, st.p, (x) => x.bpm !== null);
-  return b && (st.p - b.i) / st.buf.fs < BPM_STALE_S ? String(Math.round(b.bpm)) : "";
+  const b = currentBeat(st, (x) => x.bpm !== null);
+  return b ? String(Math.round(b.bpm)) : "";
 }
 
 const dim = (st) => (st.info && st.info.state === "streaming" ? 1 : 0.35);
@@ -305,7 +311,7 @@ class TachoPanel extends TrendPanel {
     }
     const values = [];
     for (const st of sts) {
-      const last = st.p === null ? null : lastBeat(st.beats, st.p, (b) => b.ok);
+      const last = currentBeat(st, (b) => b.ok);
       if (last) values.push({ text: `${fmt(Math.round(last.rr))} ms`, color: st.color });
     }
     const f = this.frame(col, cfg.tacho, T, t("tacho.title"), values, this.range.lo === null ? { lo: 600, hi: 1000 } : this.range);
@@ -341,7 +347,7 @@ class RmssdPanel extends TrendPanel {
     if (all.length) this.range.follow(0, Math.max(40, Math.max(...all) * 1.2), dt);
     const values = [];
     for (const st of sts) {
-      const last = st.p === null ? null : lastBeat(st.beats, st.p, (b) => b.rmssd !== null);
+      const last = currentBeat(st, (b) => b.rmssd !== null);
       if (last) values.push({ text: `${fmt(Math.round(last.rmssd))} ms`, color: st.color });
     }
     const f = this.frame(col, cfg.rmssd, T, serverConfig ? t("rmssd.title", { window: serverConfig.rmssd_window_s }) : "RMSSD (ms)", values, this.range.lo === null ? { lo: 0, hi: 100 } : this.range);

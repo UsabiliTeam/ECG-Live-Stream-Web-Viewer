@@ -43,7 +43,7 @@ RPEAK_SEARCH_AFTER_S = 0.15    # ... and after the threshold crossing (also the 
 RPEAK_TWAVE_S = 0.36           # a hump this soon after a QRS ...
 RPEAK_TWAVE_FRAC = 0.5         # ... and flatter than this x the QRS hump is a T wave
 RPEAK_OVERDUE = 1.66           # a beat later than this x mean RR halves the threshold
-RPEAK_LOST_S = 2.0             # no QRS for this long: halve the running hump height
+RPEAK_LOST_S = 2.0             # no QRS for this long: correct the running hump height (rpeak.py, Method step 3)
 RPEAK_LEARN_S = 2.0            # learning phase after every (re)start: no detections
 RPEAK_SETTLE_S = 0.5           # filter start-up ignored while learning
 
