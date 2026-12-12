@@ -1,0 +1,294 @@
+"""The hub: owns the straps, numbers their ECG samples, finds R peaks, and fans every change out to the connected browsers.
+
+Interface (all on the asyncio loop)
+    hub = Hub(names, settings, strap_factory=Strap, scan_fn=straps.scan)
+    hub.subscribe(fn) -> unsubscribe()   fn(text) gets every message as a JSON string. A new subscriber first gets the current state:
+                                         config, straps, known, scan, then per strap the last config.HISTORY_ECG_S of ECG and
+                                         config.HISTORY_BEATS_S of beats, so a freshly opened view is full at once
+    await hub.scan()                     scan for nearby straps; result goes out as a 'scan' message (and is returned)
+    hub.connect(address, name)           add a strap and start connecting (idempotent per address); remembers real straps;
+                                         Problem too_many_straps when every colour is taken
+    await hub.disconnect(address)        stop and remove a strap; KeyError if unknown
+    hub.set_alias(strap_id, alias)       name a strap (connected or remembered); KeyError if unknown, problems.Problem
+    hub.set_color(strap_id, index)       colour of a connected strap (0..config.COLORS_N-1); a strap that had it gets the old one
+                                         (swap), so connected straps never share a colour; KeyError / Problem
+    hub.set_rmssd_window(seconds)        change the setting; recomputes the RMSSD of the stored beats and sends them again
+                                         (beats message with replace=true); Problem
+    hub.forget(strap_id)                 drop a remembered strap; KeyError if unknown
+    hub.add_sim(n)                       add n simulated straps
+    await hub.close()                    stop every strap
+
+Messages (JSON objects, field 'type'):
+    config  {rmssd_window_s, rmssd_window_min_s, rmssd_window_max_s}   settings and their range; on subscribe and on change
+    straps  {straps: [info ...]}        info = strap.info() + alias (str|null) + label (alias, else the device name)
+                                         + color (palette index, unique among connected straps); on every change
+    known   {known: [{id, alias, address, name, connected}]}    remembered real straps
+    ecg     {id, i0, reset, fs, t, s: [microvolt ...]}         i0 = index of s[0] in this strap's continuous sample count;
+                                         t = server time (s, epoch) when the frame arrived: lets a page put all straps on one time axis
+    beats   {id, beats: [{i, rr, ok, rmssd, bpm} ...], replace} R peaks (fractional sample index, same count as ecg); see hrv.Beat.
+                                         replace=true: this is the strap's whole beat history (after a setting change), not new beats
+    scan    {busy, scanned, seconds, found: [{name, address, rssi, alias}], error: null | {code, params}}
+                                         scanned: a scan has finished at least once; seconds: length of one scan (progress bar)
+    error   {id, code, params}           a strap problem worth showing (text: web/i18n.json problem.<code>)
+
+Sample numbering (EcgTrack): the H10 stamps each frame with the sensor time of its last sample. Consecutive frames continue the count.
+A gap up to config.MAX_GAP_S advances the count by the missing samples (the display shows a blank stretch of the true length); a
+longer gap, a clock jump backwards or the first frame sets reset=true (the display starts a fresh trace). R-peak detection and the
+RR series restart at every gap or reset, so no RR ever spans missing data.
+
+Test: .venv/bin/python -m unittest tests.test_hub
+"""
+import json
+import logging
+import time
+from collections import deque
+
+from . import config, straps
+from .hrv import BeatSeries, rmssd_series
+from .names import valid_color
+from .problems import Problem
+from .rpeak import RPeakDetector
+
+log = logging.getLogger("ecglive.hub")
+
+
+class EcgTrack:
+    """Continuous sample index for one strap from the sensor timestamps. Pure logic."""
+
+    def __init__(self, fs=config.ECG_FS):
+        self.fs = fs
+        self.next_i = None          # index the next frame's first sample should get
+        self.last_ns = None
+
+    def push(self, last_ns, n):
+        """-> (i0, reset) for a frame of n samples whose last sample has sensor time last_ns."""
+        if n <= 0:
+            raise ValueError("empty ECG frame")
+        if self.last_ns is None:
+            i0, reset = 0, True
+        else:
+            dt_s = (last_ns - self.last_ns) / 1e9           # sensor time from the previous frame's last sample to this one's
+            missing_s = dt_s - n / self.fs                  # time not covered by this frame's samples
+            if missing_s < -config.CLOCK_TOL_S or missing_s > config.MAX_GAP_S:
+                i0, reset = 0, True
+            elif missing_s > config.CLOCK_TOL_S:
+                i0, reset = self.next_i + round(missing_s * self.fs), False
+            else:
+                i0, reset = self.next_i, False
+        self.next_i, self.last_ns = i0 + n, last_ns
+        return i0, reset
+
+
+class _Stream:
+    """Per-strap processing state and the history replayed to new subscribers."""
+
+    def __init__(self, rmssd_window_s, fs=config.ECG_FS):
+        self.fs = fs
+        self.track = EcgTrack(fs)
+        self.detector = RPeakDetector(fs)
+        self.series = BeatSeries(fs, rmssd_window_s)
+        self.frames = deque()       # ecg message dicts of the last HISTORY_ECG_S
+        self.beats = deque()        # beat dicts of the last HISTORY_BEATS_S
+
+    def ecg(self, last_ns, samples, t):
+        """-> (ecg message dict, [beat dicts]); t = arrival time (server clock)"""
+        expected = self.track.next_i
+        i0, reset = self.track.push(last_ns, len(samples))
+        if reset or i0 != expected:
+            self.series.restart()
+        if reset:
+            self.frames.clear()
+            self.beats.clear()
+        msg = {"i0": i0, "reset": reset, "fs": self.fs, "t": round(t, 3), "s": samples}
+        self.frames.append(msg)
+        new = [self.series.add(r)._asdict() for r in self.detector.push(i0, samples, reset)]
+        self.beats.extend(new)
+        end = i0 + len(samples)
+        while self.frames and (end - self.frames[0]["i0"]) / self.fs > config.HISTORY_ECG_S:
+            self.frames.popleft()
+        while self.beats and (end - self.beats[0]["i"]) / self.fs > config.HISTORY_BEATS_S:
+            self.beats.popleft()
+        return msg, new
+
+    def set_rmssd_window(self, seconds):
+        self.series.rmssd_window_s = seconds
+        for b, r in zip(self.beats, rmssd_series(self.beats, self.fs, seconds)):
+            b["rmssd"] = r
+
+
+class Hub:
+    def __init__(self, names, settings, strap_factory=straps.Strap, scan_fn=straps.scan, sim_factory=straps.SimStrap):
+        self.names, self.settings = names, settings
+        self._strap_factory, self._scan_fn, self._sim_factory = strap_factory, scan_fn, sim_factory
+        self.straps = {}            # address -> strap, in connect order
+        self._streams = {}          # address -> _Stream
+        self._subs = []
+        self._scan_state = {"busy": False, "scanned": False, "seconds": config.SCAN_S, "found": [], "error": None}
+        self._sim_count = 0
+
+    # ---- subscribers ----
+    def subscribe(self, fn):
+        self._subs.append(fn)
+        fn(self._config_msg())
+        fn(self._msg("straps", straps=self.strap_list()))
+        fn(self._msg("known", known=self.known_list()))
+        fn(self._msg("scan", **self._scan_state))
+        for address, st in self._streams.items():
+            sid = self.straps[address].id
+            for k, f in enumerate(st.frames):
+                fn(self._msg("ecg", id=sid, **{**f, "reset": f["reset"] or k == 0}))
+            if st.beats:
+                fn(self._msg("beats", id=sid, beats=list(st.beats), replace=True))
+
+        def unsubscribe():
+            if fn in self._subs:
+                self._subs.remove(fn)
+        return unsubscribe
+
+    def _broadcast(self, text):
+        for fn in list(self._subs):
+            try:
+                fn(text)
+            except Exception:                                  # one broken client must not stop the others
+                log.exception("subscriber")
+
+    def _config_msg(self):
+        return self._msg("config", **self.settings.as_dict(),
+                         rmssd_window_min_s=config.RMSSD_WINDOW_MIN_S, rmssd_window_max_s=config.RMSSD_WINDOW_MAX_S)
+
+    @staticmethod
+    def _msg(typ, **data):
+        return json.dumps({"type": typ, **data}, separators=(",", ":"))
+
+    def strap_list(self):
+        out = []
+        for s in self.straps.values():
+            alias = self.names.alias(s.id)
+            out.append({**s.info(), "alias": alias, "label": alias or s.name, "color": self.names.color(s.id)})
+        return out
+
+    def known_list(self):
+        connected = {s.id for s in self.straps.values()}
+        return [{**k, "connected": k["id"] in connected} for k in self.names.known()]
+
+    def _straps_changed(self):
+        self._broadcast(self._msg("straps", straps=self.strap_list()))
+
+    def _known_changed(self):
+        self._broadcast(self._msg("known", known=self.known_list()))
+
+    # ---- commands ----
+    async def scan(self):
+        if self._scan_state["busy"]:
+            return self._scan_state
+        self._set_scan(busy=True, error=None)
+        try:
+            found = await self._scan_fn()
+            self._set_scan(busy=False, scanned=True, found=self._annotate([f for f in found if f["address"] not in self.straps]))
+        except Exception as e:
+            log.warning("scan failed: %r", e)
+            self._set_scan(busy=False, scanned=True, found=[], error=straps.describe_scan_error(e).as_dict())
+        return self._scan_state
+
+    def _annotate(self, found):
+        return [{**f, "alias": self.names.alias(straps.short_id(f["name"], f["address"]))} for f in found]
+
+    def _set_scan(self, **kw):
+        self._scan_state = {**self._scan_state, **kw}
+        self._broadcast(self._msg("scan", **self._scan_state))
+
+    def connect(self, address, name):
+        if not isinstance(address, str) or not address or len(address) > 64:
+            raise ValueError("invalid address")
+        if not isinstance(name, str) or len(name) > 64:
+            raise ValueError("invalid name")
+        if address in self.straps:
+            return self.straps[address]
+        strap = self._strap_factory(address, name, self)
+        if not strap.simulated:
+            self.names.remember(strap.id, address, name)
+        self._add(strap)
+        self._set_scan(found=[f for f in self._scan_state["found"] if f["address"] != address])
+        self._known_changed()
+        return strap
+
+    def add_sim(self, n):
+        for _ in range(n):
+            self._add(self._sim_factory(str(self._sim_count + 1), self, bpm=config.SIM_BPM + config.SIM_BPM_STEP * self._sim_count))
+            self._sim_count += 1
+
+    def _add(self, strap):
+        used = {self.names.color(s.id) for s in self.straps.values()}
+        if len(used) >= config.COLORS_N:
+            raise Problem("too_many_straps", max=config.COLORS_N)
+        mine = self.names.color(strap.id)
+        if mine is None or mine in used:
+            self.names.set_color(strap.id, min(set(range(config.COLORS_N)) - used))
+        self.straps[strap.address] = strap
+        self._streams[strap.address] = _Stream(self.settings.rmssd_window_s)
+        strap.start()
+        self._straps_changed()
+
+    async def disconnect(self, address):
+        strap = self.straps[address]
+        await strap.stop()
+        del self.straps[address]
+        del self._streams[address]
+        self._straps_changed()
+        self._known_changed()
+
+    def set_alias(self, strap_id, alias):
+        ids = {s.id for s in self.straps.values()} | {k["id"] for k in self.names.known()}
+        if strap_id not in ids:
+            raise KeyError(strap_id)
+        if alias and alias.strip().lower() in {i.lower() for i in ids - {strap_id}}:
+            raise Problem("alias_is_id", alias=alias.strip())
+        self.names.set_alias(strap_id, alias)
+        self._straps_changed()
+        self._known_changed()
+        self._set_scan(found=self._annotate(self._scan_state["found"]))
+
+    def set_color(self, strap_id, index):
+        by_id = {s.id: s for s in self.straps.values()}
+        if strap_id not in by_id:
+            raise KeyError(strap_id)
+        if not valid_color(index):
+            raise Problem("color_range", max=config.COLORS_N - 1)
+        old = self.names.color(strap_id)
+        for other in by_id:
+            if other != strap_id and self.names.color(other) == index:
+                self.names.set_color(other, old)              # swap: never two connected straps with one colour
+        self.names.set_color(strap_id, index)
+        self._straps_changed()
+
+    def set_rmssd_window(self, seconds):
+        self.settings.set_rmssd_window(seconds)
+        self._broadcast(self._config_msg())
+        for address, st in self._streams.items():
+            st.set_rmssd_window(self.settings.rmssd_window_s)
+            self._broadcast(self._msg("beats", id=self.straps[address].id, beats=list(st.beats), replace=True))
+
+    def forget(self, strap_id):
+        self.names.forget(strap_id)
+        self._known_changed()
+
+    async def close(self):
+        for address in list(self.straps):
+            await self.disconnect(address)
+
+    # ---- strap sink ----
+    def strap_changed(self, strap):
+        if strap.address in self.straps:
+            self._straps_changed()
+
+    def strap_ecg(self, strap, last_ns, samples):
+        st = self._streams.get(strap.address)
+        if st is None:
+            return                                             # removed meanwhile
+        msg, beats = st.ecg(last_ns, samples, time.time())
+        self._broadcast(self._msg("ecg", id=strap.id, **msg))
+        if beats:
+            self._broadcast(self._msg("beats", id=strap.id, beats=beats, replace=False))
+
+    def strap_error(self, strap, problem):
+        self._broadcast(self._msg("error", id=strap.id, **problem.as_dict()))

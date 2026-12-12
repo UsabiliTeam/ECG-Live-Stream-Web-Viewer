@@ -1,0 +1,3 @@
+# bleak: Bluetooth LE to the Polar H10 (macOS CoreBluetooth). aiohttp: web server + WebSocket on the same asyncio loop.
+bleak>=1.0
+aiohttp>=3.9
