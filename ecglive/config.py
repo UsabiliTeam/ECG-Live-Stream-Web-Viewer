@@ -2,7 +2,7 @@
 from pathlib import Path
 
 # ---- web server ----
-HOST = "127.0.0.1"            # localhost only by default: plain HTTP, no login (see README "Security")
+HOST = "127.0.0.1"            # localhost only by default: plain HTTP, no login (see README "Security", docs/HANDBUCH.md "Sicherheit")
 PORT = 8130
 
 # ---- storage ----

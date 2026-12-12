@@ -14,7 +14,8 @@ Klangschale gibt den Takt an (hoher Ton = einatmen, tiefer Ton = ausatmen). Oben
 
 Das Protokoll enthält jede Phase mit Abschnitt, Art (`in`, `out`, `hold`, `free`), geplanter Dauer und Startzeit in ms seit
 1970 (`epoch_ms`). Das ist dieselbe Uhr wie das Feld `t` in den Nachrichten von EKG Live, wenn beides auf demselben Rechner
-läuft. So lassen sich Atemzüge und Phasen sekundengenau vergleichen.
+läuft. Zusammen mit einer Aufnahme (`python -m ecglive.record`, siehe Handbuch) lassen sich Atemzüge und Phasen sekundengenau
+vergleichen.
 
 `?from=<s>` steigt später ein (nur zum Testen der Seite).
 
