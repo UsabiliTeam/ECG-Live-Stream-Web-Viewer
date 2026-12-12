@@ -44,6 +44,9 @@ class TextsTest(unittest.TestCase):
         keys |= {f"panel.{p}" for p in js_list(views, "PANEL_NAMES")}
         keys |= {f"window.{w}" for w in re.findall(r"(\w+): \[\d+, \d+, \d+\]", views)}     # WINDOWS entries
         keys |= {f"state.{s}" for s in js_list(JS["common.js"], "STATES")}
+        m = re.search(r"const RESP_STATE = \{(.*?)\n\};", views, re.S)                 # breathing state -> [short, long] keys
+        assert m, "RESP_STATE"
+        keys |= set(re.findall(r'"([\w.]+)"', m.group(1)))
         for src in (p.read_text(encoding="utf-8") for p in PKG.glob("*.py")):
             keys |= {f"problem.{c}" for c in re.findall(r'Problem\(\s*"(\w+)"', src)}
         return keys
@@ -57,7 +60,7 @@ class TextsTest(unittest.TestCase):
         # t(cond ? "a" : "b") forms must be found by the scan above; spot-check a few known ones
         used = self.used_keys()
         for key in ("control.serverUp", "control.serverDown", "ecg.captionPeaks", "ecg.caption", "window.rmssd",
-                    "state.noData", "problem.network", "problem.bluetooth_denied", "problem.unknown_strap"):
+                    "state.noData", "resp.wait", "resp.state.none", "problem.network", "problem.bluetooth_denied", "problem.unknown_strap"):
             self.assertIn(key, used)
 
     def test_no_unused_texts(self):

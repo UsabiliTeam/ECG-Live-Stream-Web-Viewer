@@ -1,7 +1,8 @@
 """Polar H10 straps: a real one over Bluetooth (bleak) and a simulated one, with the same interface.
 
 Both run as tasks on the app's asyncio loop (the same loop as the web server). Each strap has its own connection and reconnect loop;
-one dropping touches no other. A connected strap always streams ECG (130 Hz) and heart rate.
+one dropping touches no other. A connected strap streams ECG (130 Hz), heart rate and, if the strap accepts it, acceleration
+(config.ACC_FS; a refused ACC stream never stops the ECG).
 
 Interface
     strap = Strap(address, name, sink)  or  SimStrap(name, sink)
@@ -15,6 +16,7 @@ Interface
     sink (the hub) gets, on the loop:
         sink.strap_changed(strap)                    state, bpm, contact or battery changed
         sink.strap_ecg(strap, last_ns, samples)      one frame: microvolt ints; last_ns = sensor clock of the LAST sample
+        sink.strap_acc(strap, last_ns, samples)      one frame: [(x, y, z) milli-g ...]; same sensor clock as ECG
         sink.strap_error(strap, problem)             a problems.Problem worth showing
 
 Test: .venv/bin/python -m unittest tests.test_straps
@@ -89,7 +91,7 @@ class Strap(_Base):
         super().__init__(address, name, sink)
         self._factory = client_factory           # (target, disconnected_callback) -> client; default bleak.BleakClient
         self._rescan = rescan or _find_device    # async (address) -> BLEDevice | None
-        self._ctrl_wait = None                   # future for the reply to the running PMD command
+        self._ctrl_wait = None                   # (measurement type, future) for the reply to the running PMD command
         self._last_ecg = 0.0
 
     async def _run(self):
@@ -148,47 +150,63 @@ class Strap(_Base):
         await client.start_notify(pmd.PMD_DATA, self._on_data)
         self._set(state="noData")
         started, last_try = False, -math.inf
+        acc_started, acc_try, acc_told = False, -math.inf, False
         while not lost.is_set():
             now = time.monotonic()
             if not started and now - last_try >= config.STREAM_RETRY_S:
                 last_try = now
-                started = await self._start_ecg(client)
+                status = await self._command(client, pmd.ECG, pmd.START_ECG)
+                started = status in pmd.STATUS_OK
                 if started:
                     self._last_ecg = time.monotonic()
                     self._set(state="streaming")
+                else:
+                    self._sink.strap_error(self, Problem("ecg_no_reply") if status is None else Problem("ecg_refused", status=status))
             elif started and self.state == "streaming" and now - self._last_ecg > config.NO_DATA_S:
                 self._set(state="noData")
+            elif started and not acc_started and now - acc_try >= config.STREAM_RETRY_S:
+                acc_try = now                            # after the ECG runs: ACC is the extra, never in its way
+                status = await self._command(client, pmd.ACC, pmd.start_acc(config.ACC_FS, config.ACC_RANGE_G))
+                acc_started = status in pmd.STATUS_OK
+                if not acc_started and not acc_told:     # told once per connection; tried again quietly
+                    acc_told = True
+                    self._sink.strap_error(self, Problem("acc_no_reply") if status is None else Problem("acc_refused", status=status))
             try:
                 await asyncio.wait_for(lost.wait(), 0.5)
             except asyncio.TimeoutError:
                 pass
 
-    async def _start_ecg(self, client):
+    async def _command(self, client, kind, command):
+        """Write a PMD command for measurement type `kind`; -> the strap's status code, or None without a reply in time."""
         fut = asyncio.get_running_loop().create_future()
-        self._ctrl_wait = fut
+        self._ctrl_wait = (kind, fut)
         try:
-            await client.write_gatt_char(pmd.PMD_CTRL, pmd.START_ECG, response=True)
-            status = await asyncio.wait_for(fut, config.CTRL_TIMEOUT_S)
+            await client.write_gatt_char(pmd.PMD_CTRL, command, response=True)
+            return await asyncio.wait_for(fut, config.CTRL_TIMEOUT_S)
         except asyncio.TimeoutError:
-            self._sink.strap_error(self, Problem("ecg_no_reply"))
-            return False
+            return None
         finally:
             self._ctrl_wait = None
-        if status not in pmd.STATUS_OK:
-            self._sink.strap_error(self, Problem("ecg_refused", status=status))
-            return False
-        return True
 
     # ---- notifications (bleak calls them on the loop) ----
     def _on_ctrl(self, _char, data):
         r = pmd.parse_ctrl(bytes(data))
-        fut = self._ctrl_wait
-        if r is not None and r[1] == pmd.ECG and fut is not None and not fut.done():
-            fut.set_result(r[2])
+        wait = self._ctrl_wait
+        if r is not None and wait is not None and r[1] == wait[0] and not wait[1].done():
+            wait[1].set_result(r[2])
 
     def _on_data(self, _char, data):
+        b = bytes(data)
+        if b[:1] == bytes([pmd.ACC]):
+            try:
+                last_ns, xyz = pmd.parse_acc(b)
+            except ValueError as e:
+                self._sink.strap_error(self, Problem("bad_acc_frame", detail=str(e)))
+                return
+            self._sink.strap_acc(self, last_ns, xyz)
+            return
         try:
-            last_ns, samples = pmd.parse_ecg(bytes(data))
+            last_ns, samples = pmd.parse_ecg(b)
         except ValueError as e:
             self._sink.strap_error(self, Problem("bad_ecg_frame", detail=str(e)))
             return
@@ -263,8 +281,22 @@ class SimStrap(_Base):
         self._phase = self._rng.random() * 2 * math.pi             # straps do not breathe in sync
         self.beats = [0.3]                                          # R-peak times (s) since the start; tests read them
 
+    GRAVITY_MG = (-980.0, 60.0, 170.0)                             # strap upright on the chest (axis directions as assumed here)
+
+    def breath_at(self, t):
+        """Breathing phase signal in -1..1 (inspiration = rising); drives both the RSA and the chest movement."""
+        return math.sin(2 * math.pi * config.SIM_RESP_HZ * t + self._phase)
+
     def rr_at(self, t):
-        return self._mean_rr + config.SIM_RSA_DEPTH_S * math.sin(2 * math.pi * config.SIM_RESP_HZ * t + self._phase)
+        return self._mean_rr - config.SIM_RSA_DEPTH_S * self.breath_at(t)       # heart rate rises during inspiration
+
+    def acc_at(self, t):
+        """(x, y, z) milli-g at time t: gravity, the chest tilting with each breath, sensor noise."""
+        b = config.SIM_ACC_BREATH_MG * self.breath_at(t)
+        n = config.SIM_ACC_NOISE_MG
+        g = self.GRAVITY_MG
+        return (round(g[0] + 0.2 * b + self._rng.gauss(0, n)), round(g[1] + 0.4 * b + self._rng.gauss(0, n)),
+                round(g[2] + b + self._rng.gauss(0, n)))
 
     def value_at(self, t):
         """Microvolts at time t (s since the start). Extends self.beats as needed."""
@@ -286,6 +318,24 @@ class SimStrap(_Base):
         await asyncio.sleep(0.3)
         self._set(state="streaming", contact=True)
         ns0 = self._rng.randrange(10 ** 12, 10 ** 13)              # sensor clock, like the H10's, unrelated to wall time
+        acc = asyncio.create_task(self._run_acc(ns0, loop.time()))
+        try:
+            await self._run_ecg(ns0)
+        finally:
+            acc.cancel()
+
+    async def _run_acc(self, ns0, start):
+        loop = asyncio.get_running_loop()
+        n, frame_s, next_t = 0, config.SIM_ACC_FRAME_N / config.ACC_FS, start
+        while True:
+            next_t += frame_s
+            await asyncio.sleep(max(0.0, next_t - loop.time()))
+            xyz = [self.acc_at((n + i) / config.ACC_FS) for i in range(config.SIM_ACC_FRAME_N)]
+            n += config.SIM_ACC_FRAME_N
+            self._sink.strap_acc(self, ns0 + round((n - 1) * 1e9 / config.ACC_FS), xyz)
+
+    async def _run_ecg(self, ns0):
+        loop = asyncio.get_running_loop()
         n, frame_s, next_t, next_hr = 0, config.SIM_FRAME_N / config.ECG_FS, loop.time(), 1.0
         while True:
             next_t += frame_s

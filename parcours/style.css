@@ -1,0 +1,160 @@
+/* Farben aus MeTime: BreathBackground.swift und AccentColor (hell / dunkel). */
+:root {
+  --bg: rgb(237, 245, 242);
+  --glow-green: rgba(145, 214, 186, 0.55);
+  --glow-blue: rgba(156, 199, 240, 0.45);
+  --accent: #4e8a6b;
+  --accent-rgb: 78, 138, 107;
+  --text: #000;
+  --text-secondary: rgba(60, 60, 67, 0.6);
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: rgb(15, 26, 23);
+    --glow-green: rgba(145, 214, 186, 0.22);
+    --glow-blue: rgba(156, 199, 240, 0.18);
+    --accent: #7eb58c;
+    --accent-rgb: 126, 181, 140;
+    --text: #fff;
+    --text-secondary: rgba(235, 235, 245, 0.6);
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: rgb(15, 26, 23);
+  --glow-green: rgba(145, 214, 186, 0.22);
+  --glow-blue: rgba(156, 199, 240, 0.18);
+  --accent: #7eb58c;
+  --accent-rgb: 126, 181, 140;
+  --text: #fff;
+  --text-secondary: rgba(235, 235, 245, 0.6);
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
+  color: var(--text);
+  background:
+    radial-gradient(circle calc(420px * var(--s, 1)) at 10% 0%, var(--glow-green), transparent),
+    radial-gradient(circle calc(460px * var(--s, 1)) at 100% 100%, var(--glow-blue), transparent),
+    var(--bg);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Bühne in iPhone-Punkten, wird per JS auf das Fenster skaliert. */
+#stage {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 360px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 16px 0 8px;
+  transform-origin: center center;
+}
+
+#name {
+  font-size: 17px;
+  font-weight: 600;
+  height: 22px;
+  margin-bottom: 28px;
+}
+
+#shape {
+  width: 280px;
+  height: 280px;
+  overflow: visible;
+}
+
+#texts {
+  height: 150px;
+  margin-top: 32px;
+  padding: 0 32px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+}
+
+#phase {
+  font-size: 34px;
+  font-weight: 700;
+  line-height: 41px;
+  white-space: nowrap;
+  width: 100%;
+  overflow: hidden;
+}
+
+#count {
+  font-size: 22px;
+  line-height: 28px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+#cue {
+  font-size: 15px;
+  line-height: 20px;
+  color: var(--text-secondary);
+}
+
+body.no-text #texts { display: none; }
+body.no-text #name, body.no-title #name { display: none; }
+
+/* Kreis */
+.halo { fill: rgba(var(--accent-rgb), 0.08); }
+.grad-inner { stop-color: rgba(var(--accent-rgb), 0.55); }
+.grad-outer { stop-color: rgba(var(--accent-rgb), 0.25); }
+.ring { fill: none; stroke: rgba(var(--accent-rgb), 0.35); stroke-width: 2; }
+
+/* Box */
+.box { fill: none; stroke: rgba(var(--accent-rgb), 0.25); stroke-width: 6; }
+.dot { fill: var(--accent); filter: drop-shadow(0 0 8px rgba(var(--accent-rgb), 0.5)); }
+
+/* Klang-Schalter und Vollbild */
+#sound, #fullscreen {
+  position: fixed;
+  --b: clamp(24px, calc(40px * var(--s, 1)), 52px);
+  right: calc(var(--b) * 0.3);
+  bottom: calc(var(--b) * 0.3);
+  width: var(--b);
+  height: var(--b);
+  border: none;
+  border-radius: 50%;
+  background: rgba(var(--accent-rgb), 0.15);
+  color: var(--accent);
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  opacity: 0.55;
+  transition: opacity 0.2s;
+}
+#sound:hover, #fullscreen:hover { opacity: 1; }
+#sound svg, #fullscreen svg { width: 55%; height: 55%; }
+#fullscreen { right: calc(var(--b) * 1.6); }
+#fullscreen svg { width: 48%; height: 48%; }
+#fullscreen .icon-exit, #fullscreen.on .icon-enter { display: none; }
+#fullscreen.on .icon-exit { display: block; }
+#sound:focus-visible, #fullscreen:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; opacity: 1; }
+#sound .icon-off { display: none; }
+#sound.off .icon-on { display: none; }
+#sound.off .icon-off { display: block; }
+#sound.needs-tap { opacity: 1; animation: pulse 2s ease-in-out infinite; }
+@keyframes pulse { 50% { box-shadow: 0 0 0 6px rgba(var(--accent-rgb), 0.2); } }

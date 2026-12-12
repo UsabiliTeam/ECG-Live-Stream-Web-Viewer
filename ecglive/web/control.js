@@ -4,7 +4,7 @@ import { applyI18n, problemText, t } from "./i18n.js";
 
 const $ = (id) => document.getElementById(id);
 const MAX_ERRORS = 8;
-const VIEWS = ["all", "ecg", "tacho", "rmssd", "bpm"];   // the address part after /<who>/
+const VIEWS = ["all", "ecg", "tacho", "rmssd", "bpm", "acc", "resp"];   // the address part after /<who>/
 let straps = [];
 let known = [];
 let scan = { busy: false, scanned: false, found: [], error: null, seconds: 0 };

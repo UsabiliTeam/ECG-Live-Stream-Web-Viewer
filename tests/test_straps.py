@@ -10,7 +10,7 @@ from ecglive.straps import SimStrap, Strap, short_id
 
 class Sink:
     def __init__(self):
-        self.states, self.frames, self.errors = [], [], []
+        self.states, self.frames, self.errors, self.acc = [], [], [], []
 
     def strap_changed(self, s):
         if not self.states or self.states[-1] != s.state:
@@ -19,16 +19,20 @@ class Sink:
     def strap_ecg(self, s, last_ns, samples):
         self.frames.append((last_ns, samples))
 
+    def strap_acc(self, s, last_ns, xyz):
+        self.acc.append((last_ns, xyz))
+
     def strap_error(self, s, problem):
         self.errors.append(problem)
 
 
 class FakeClient:
-    """Answers the ECG start with `status`; records commands. Instances are kept in FakeClient.made."""
+    """Answers the ECG start with `status`, the ACC start with `acc_status` (None: no reply); records commands.
+    Instances are kept in FakeClient.made."""
     made = []
 
-    def __init__(self, target, on_lost, connect_ok=True, status=0):
-        self.target, self.on_lost, self.connect_ok, self.status = target, on_lost, connect_ok, status
+    def __init__(self, target, on_lost, connect_ok=True, status=0, acc_status=0):
+        self.target, self.on_lost, self.connect_ok, self.status, self.acc_status = target, on_lost, connect_ok, status, acc_status
         self.notify, self.writes, self.disconnected = {}, [], False
         FakeClient.made.append(self)
 
@@ -46,6 +50,8 @@ class FakeClient:
         self.writes.append(bytes(data))
         if data == pmd.START_ECG:
             asyncio.get_running_loop().call_soon(self.notify[pmd.PMD_CTRL], None, bytearray([0xF0, 2, 0, self.status, 0]))
+        elif data[:2] == bytes([2, pmd.ACC]) and self.acc_status is not None:
+            asyncio.get_running_loop().call_soon(self.notify[pmd.PMD_CTRL], None, bytearray([0xF0, 2, pmd.ACC, self.acc_status, 0]))
 
     async def disconnect(self):
         self.disconnected = True
@@ -53,6 +59,10 @@ class FakeClient:
     def send_ecg(self, last_ns, samples):
         body = b"".join((v & 0xFFFFFF).to_bytes(3, "little") for v in samples)
         self.notify[pmd.PMD_DATA](None, bytearray(bytes([0]) + struct.pack("<Q", last_ns) + b"\x00" + body))
+
+    def send_acc(self, last_ns, xyz):
+        body = b"".join(v.to_bytes(2, "little", signed=True) for s in xyz for v in s)
+        self.notify[pmd.PMD_DATA](None, bytearray(bytes([pmd.ACC]) + struct.pack("<Q", last_ns) + b"\x01" + body))
 
     def drop(self):
         self.on_lost(self)
@@ -82,10 +92,13 @@ class StrapTest(unittest.IsolatedAsyncioTestCase):
         s.start()
         await until(lambda: s.state == "streaming")
         c = FakeClient.made[0]
-        self.assertEqual(c.writes, [pmd.START_ECG])
+        await until(lambda: len(c.writes) == 2)
+        self.assertEqual(c.writes, [pmd.START_ECG, pmd.start_acc(config.ACC_FS, config.ACC_RANGE_G)])
         self.assertEqual(s.battery, 87)
         c.send_ecg(42, [100, -100])
         self.assertEqual(self.sink.frames, [(42, [100, -100])])
+        c.send_acc(43, [(1, -1000, 25), (-2, -998, 30)])
+        self.assertEqual(self.sink.acc, [(43, [(1, -1000, 25), (-2, -998, 30)])])
         c.notify[pmd.HR_MEASUREMENT](None, bytearray([4 | 2, 61]))
         self.assertEqual((s.bpm, s.contact), (61, True))
         await s.stop()
@@ -96,9 +109,10 @@ class StrapTest(unittest.IsolatedAsyncioTestCase):
         s = self.strap()
         s.start()
         await until(lambda: s.state == "streaming")
-        FakeClient.made[0].notify[pmd.PMD_DATA](None, bytearray(b"\x02" + b"\x00" * 12))
-        self.assertEqual(self.sink.frames, [])
-        self.assertTrue(any(e.code == "bad_ecg_frame" for e in self.sink.errors))
+        FakeClient.made[0].notify[pmd.PMD_DATA](None, bytearray(b"\x07" + b"\x00" * 12))       # unknown measurement type
+        FakeClient.made[0].notify[pmd.PMD_DATA](None, bytearray(b"\x02" + b"\x00" * 8 + b"\x01" + b"\x00" * 5))  # ACC, 5 bytes
+        self.assertEqual((self.sink.frames, self.sink.acc), ([], []))
+        self.assertEqual({e.code for e in self.sink.errors}, {"bad_ecg_frame", "bad_acc_frame"})
         await s.stop()
 
     async def test_reconnects_after_drop(self):
@@ -127,6 +141,17 @@ class StrapTest(unittest.IsolatedAsyncioTestCase):
             await until(lambda: len(FakeClient.made) == 1 and len(FakeClient.made[0].writes) >= 2)
         self.assertEqual(s.state, "noData")
         self.assertTrue(any(e.code == "ecg_refused" for e in self.sink.errors))
+        await s.stop()
+
+    async def test_refused_acc_keeps_ecg_and_is_told_once(self):
+        s = self.strap(acc_status=1)
+        with mock.patch.object(config, "STREAM_RETRY_S", 0.05):
+            s.start()
+            await until(lambda: len(FakeClient.made[0].writes) >= 4 if FakeClient.made else False)
+        self.assertEqual(s.state, "streaming")
+        FakeClient.made[0].send_ecg(5, [7])
+        self.assertEqual(self.sink.frames, [(5, [7])])
+        self.assertEqual([e.code for e in self.sink.errors], ["acc_refused"])
         await s.stop()
 
     async def test_no_samples_becomes_no_data(self):
@@ -186,6 +211,25 @@ class SimStrapTest(unittest.IsolatedAsyncioTestCase):
         step = config.SIM_FRAME_N * 1e9 / config.ECG_FS
         self.assertTrue(all(abs((b - a) - step) < 2 for a, b in zip(ns, ns[1:])))
         self.assertTrue(all(len(f[1]) == config.SIM_FRAME_N for f in sink.frames))
+        acc_ns = [f[0] for f in sink.acc]
+        self.assertGreaterEqual(len(acc_ns), 3)                          # ACC streams alongside, on its own continuous clock
+        acc_step = config.SIM_ACC_FRAME_N * 1e9 / config.ACC_FS
+        self.assertTrue(all(abs((b - a) - acc_step) < 2 for a, b in zip(acc_ns, acc_ns[1:])))
+        n = len(sink.acc)
+        await asyncio.sleep(0.5)
+        self.assertEqual(len(sink.acc), n)                                # stop() ended the ACC task too
+
+    def test_acc_breathes_at_the_simulated_rate_in_phase_with_rsa(self):
+        sim = SimStrap("1", Sink(), seed=4)
+        fs = config.ACC_FS
+        z = [sim.acc_at(i / fs)[2] for i in range(60 * fs)]
+        mean = sum(z) / len(z)
+        smooth = [sum(z[k:k + 10]) / 10 - mean for k in range(len(z) - 10)]            # 0.2 s average against the noise
+        ups = [k for k in range(1, len(smooth)) if smooth[k - 1] < 0 <= smooth[k]]
+        ups = [k for i, k in enumerate(ups) if i == 0 or k - ups[i - 1] > fs]           # one per breath
+        self.assertAlmostEqual(len(ups) / 60, config.SIM_RESP_HZ, delta=0.02)
+        t = 2.0                                                                           # inspiration (z rising): shorter RR
+        self.assertEqual(sim.rr_at(t) < sim._mean_rr, sim.breath_at(t) > 0)
 
 
 if __name__ == "__main__":

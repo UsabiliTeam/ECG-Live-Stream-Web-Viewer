@@ -1,7 +1,7 @@
-# EKG Live (ecglive) · v0.4.0
+# EKG Live (ecglive) · v0.5.0
 
 Zeigt das EKG von einem oder mehreren Polar‑H10‑Brustgurten live im Browser, für Demonstrationen im Hörsaal: rohes EKG, erkannte
-R‑Zacken, Tachogramm (RR‑Intervalle), RMSSD und Herzfrequenz. Ein Python‑Prozess verbindet sich per Bluetooth mit den Gurten und
+R‑Zacken, Tachogramm (RR‑Intervalle), RMSSD, Herzfrequenz, die Beschleunigung des Gurts (ACC) und daraus die Atmung. Ein Python‑Prozess verbindet sich per Bluetooth mit den Gurten und
 stellt die Seiten bereit. Beliebig viele Browserfenster bzw. iframes in Folien können gleichzeitig zusehen.
 
 **Sprache:** Die Seiten erscheinen auf Deutsch oder Englisch, je nach Spracheinstellung des Browsers (andere Sprachen: Englisch).
@@ -16,7 +16,7 @@ das Terminal: erlauben (Systemeinstellungen > Datenschutz & Sicherheit > Bluetoo
 
 | Option | Wirkung |
 |---|---|
-| `--sim N` | N simulierte Gurte (64, 73, 82 … bpm, Atemmodulation der RR‑Intervalle). Überall als „simuliert“ markiert. |
+| `--sim N` | N simulierte Gurte (64, 73, 82 … bpm, Atmung 12/min: moduliert die RR‑Intervalle und bewegt die Beschleunigung). Überall als „simuliert“ markiert. |
 | `--port 8130` | Port |
 | `--host 127.0.0.1` | Nur dieser Rechner (Standard). `0.0.0.0` öffnet für das Netz, siehe Sicherheit. |
 
@@ -39,8 +39,8 @@ Schema: **`/<wer>/<darstellung>?optionen`**
 | Teil | Werte |
 |---|---|
 | `wer` | `all` (alle verbundenen Gurte, in Verbindungsreihenfolge) · eine Kennung (`p1`) · eine Gurt‑ID (`1496B436`, steht auf dem Gurt); Groß‑/Kleinschreibung egal |
-| `darstellung` | `ecg` rohes EKG · `tacho` Tachogramm · `rmssd` RMSSD‑Verlauf · `bpm` große Herzfrequenz · `all` = `ecg+tacho+rmssd` mit R‑Zacken. Kombinierbar mit `+`, Reihenfolge = von oben nach unten, z. B. `/p1/ecg+bpm` |
-| Optionen | `peaks=1`/`0` (R‑Zacken im EKG; bei `all` an, sonst aus) · `overlay=1` (alle Gurte in einem Plot je Darstellung; sonst je Gurt ein Kasten) · `ecg=8` (s EKG, 2–60) · `tacho=60` (s, 10–900) · `rmssd=300` (s Verlauf, 30–1800) · `layout=columns` (Kästen nebeneinander) · `theme=dark`/`light` · `bg=none` (transparent) · `head=0`/`1` (Titelzeile) · `gear=0` (Zahnrad ausblenden) · `lang=de`/`en` (Sprache, sonst wie Browser) |
+| `darstellung` | `ecg` rohes EKG · `tacho` Tachogramm · `rmssd` RMSSD‑Verlauf · `bpm` große Herzfrequenz · `acc` Beschleunigung X/Y/Z · `resp` Atmung · `all` = `ecg+tacho+rmssd` mit R‑Zacken. Kombinierbar mit `+`, Reihenfolge = von oben nach unten, z. B. `/p1/ecg+bpm` |
+| Optionen | `peaks=1`/`0` (R‑Zacken im EKG; bei `all` an, sonst aus) · `overlay=1` (alle Gurte in einem Plot je Darstellung; sonst je Gurt ein Kasten) · `ecg=8` (s EKG, 2–60) · `tacho=60` (s, 10–900) · `rmssd=300` (s Verlauf, 30–1800) · `acc=30` (s Beschleunigung, 5–60) · `resp=60` (s Atmung, 20–300) · `layout=columns` (Kästen nebeneinander) · `theme=dark`/`light` · `bg=none` (transparent) · `head=0`/`1` (Titelzeile) · `gear=0` (Zahnrad ausblenden) · `lang=de`/`en` (Sprache, sonst wie Browser) |
 
 `/p1` allein leitet auf `/p1/all` um. `/` ist die Steuerseite (Gurte suchen, verbinden, benennen, trennen; Liste aller festen Adressen).
 Das Zahnrad schreibt jede Änderung sofort in die Adresse (nur Abweichungen vom Standard); gespeichert wird im Browser nichts, die
@@ -52,6 +52,51 @@ deckungsgleich). Eine frisch geöffnete Seite bekommt die letzten 60 s EKG und 1
 
 Die Anzeige läuft gut 1 s hinter dem Gurt her: der H10 schickt das EKG in Paketen von 73 Werten (0,56 s), die Verzögerung lässt die
 Kurve gleichmäßig laufen. Fehlen Daten (Funkloch), bleibt eine Lücke der richtigen Länge.
+
+## Beschleunigung (ACC)
+
+Jeder Gurt streamt neben dem EKG seine Beschleunigung: 50 Hz, ±8 g, x/y/z in milli‑g (`config.ACC_FS`, `ACC_RANGE_G`). Der Start
+kommt nach dem EKG; lehnt ein Gurt ACC ab, läuft das EKG ungestört weiter (eine Meldung je Verbindung). Die Darstellung `acc`
+zeigt je Achse eine Spur, jeweils um den Mittelwert des Fensters zentriert: Die Schwerkraft (rund 1000 mg) steht als Zahl in der
+Spur, sichtbar werden die kleinen Bewegungen, in Ruhe die Atmung (wenige bis einige zehn mg).
+
+## Atmung (aus der Beschleunigung)
+
+Die Darstellung `resp` zeigt die Atembewegung des Brustkorbs (mg), je Atemzug einen Punkt und die Atemfrequenz (/min). Oft geht
+das nicht, und dann sagt sie es, statt zu raten:
+
+- **Bewegung – keine Aussage**: Bewegung übertönt die Atmung (Sprechen, Gehen, Arme bewegen). Danach erst wieder nach 8 s Ruhe.
+- **wird erkannt …**: ruhig, aber noch keine 3 Atemzüge (nach Start und nach Bewegung etwa 15–25 s).
+- **keine Atmung erkennbar**: ruhig, aber seit mindestens 12 s (bzw. 1,5 typischen Atemzügen) kein Atemzug: Luft angehalten,
+  oder die Atmung ist zu flach für den Gurt.
+
+Verfahren (`resp.py`, Parameter `RESP_*` in `config.py`): Bewegung = Effektivwert über 1 s der Beschleunigung oberhalb 1 Hz, Grenze
+15 mg. Ruhe: auf 10 Hz mitteln, Bandpass 0,08–0,7 Hz (5–42 Atemzüge/min) je Achse; die Atemrichtung lernt das Verfahren als
+Hauptachse der letzten 20 s (sie hängt von Haltung und Sitz des Gurts ab). Atemzüge = Wendepunkte mit Hysterese (30 % der
+Schwankung der letzten 10 s, mindestens 1,2 mg, also über dem Rauschen beim Luftanhalten); ein Extremwert, der älter als 6 s
+ist, zählt nicht mehr (langsames Absinken beim Luftanhalten ist kein Atemzug). Frequenz = Median der letzten 5 Atemzugabstände.
+Welches Ende des Atemzugs den Punkt bekommt (Ein‑ oder Ausatmen), hängt davon ab, wie der Gurt sitzt.
+
+**Geprüft an einem geführten Atem‑Parcours** (1 Person, 12 min, Atemtakt vorgegeben, Phasenzeiten auf Millisekunden
+protokolliert):
+
+| Abschnitt (je 1 min) | vorgegeben | Atemzüge erkannt | angezeigte Frequenz am Ende |
+|---|---|---|---|
+| Sitzen, 5 s ein / 5 s aus (Beginn unregelmäßig geatmet) | 6/min | 8 | 6,5/min |
+| Sitzen, 2 s ein / 2 s aus | 15/min | 14 | 16,7/min (Median im Abschnitt 14,3) |
+| Sitzen, 4 s ein / 6 s aus | 6/min | 7 | 6,5/min |
+| Stehen, nach dem Aufstehen | 12/min | 9 (erst nach der Ruhezeit) | 12,0/min |
+| Sitzen, nach dem Hinsetzen | 8/min | 6 (erst nach der Ruhezeit) | 8,0/min |
+| Luft anhalten 20 s | – | kein falscher Atemzug | „keine Atmung erkennbar“ |
+| Sprechen / Arme bewegen / Gehen | – | keine | 95 % / 100 % / 100 % der Zeit „Bewegung“ |
+
+Die Frequenz folgt einem Wechsel mit etwa 5 Atemzügen Verzögerung: bei 12/min nach rund 25 s, bei 6/min erst nach knapp einer
+Minute. Ein kürzeres Fenster (3 Atemzüge) war an diesen Daten kaum schneller, aber deutlich unruhiger (bis 5/min daneben).
+
+Die Messung lässt sich mit dem Atem‑Parcours in [parcours/](parcours/README.md) wiederholen.
+
+Grenzen: Sprechen gilt als Bewegung (keine Aussage). Sehr flache Ruheatmung (unter etwa 3 mg) wird teils nicht erkannt. Nur an
+einer Person geprüft.
 
 ## Signalverarbeitung (auf dem Server, eine Quelle für alle Seiten)
 
@@ -79,24 +124,26 @@ mit Bewegung) rutschen einzelne Fehlerkennungen durch.
 ```
 ecglive/
   config.py     alle Konstanten (Port, Bluetooth‑Zeiten, Erkennung, HRV, Simulator, Speicherort)
-  pmd.py        Polar‑Datenformate (EKG‑Pakete, Steuer‑Antworten, Herzfrequenz), reine Funktionen
+  pmd.py        Polar‑Datenformate (EKG‑ und ACC‑Pakete, Startbefehle, Steuer‑Antworten, Herzfrequenz), reine Funktionen
   straps.py     Strap (echter H10 über bleak, eigene Wiederverbindung) und SimStrap; scan()
   rpeak.py      Online‑R‑Zacken‑Erkennung, reine Logik
   hrv.py        RR, Artefakte, RMSSD, bpm, reine Logik
+  resp.py       Atmung aus der Beschleunigung (Bewegungsprüfung, Atemrichtung, Atemzüge, Frequenz), reine Logik
   names.py      Kennungen, Farben und gespeicherte Gurte (data/names.json)
   settings.py   serverweite Einstellungen, derzeit das RMSSD‑Fenster (data/settings.json)
   jsonfile.py   JSON laden / atomar speichern
   problems.py   Meldungen an die Seiten als Code + Werte (Problem); den Text wählt die Seite in ihrer Sprache
-  hub.py        verwaltet die Gurte, nummeriert die EKG‑Werte (EcgTrack), Erkennung pro Gurt, Vorlauf für neue Seiten,
+  hub.py        verwaltet die Gurte, nummeriert die EKG‑ und ACC‑Werte (SampleTrack), R‑Zacken und Atmung pro Gurt, Vorlauf für neue Seiten,
                 verteilt Nachrichten an die Browser
   server.py     aiohttp: Seiten, JSON‑API, WebSocket /ws
   __main__.py   Kommandozeile
   web/          control.html/js (Steuerung), view.html/js (Ansichten), common.js, style.css,
                 i18n.json (alle Texte, de und en) + i18n.js (Sprachwahl, t())
 tests/          unittest, ohne Bluetooth
+parcours/       Atem‑Testparcours (eigene Seite, zum Prüfen der Atemerkennung)
 ```
 
-Alles läuft auf einer asyncio‑Schleife. Datenfluss: Gurt → `Strap` → `Hub` (Nummerierung, R‑Zacken, HRV) → JSON über WebSocket →
+Alles läuft auf einer asyncio‑Schleife. Datenfluss: Gurt → `Strap` → `Hub` (Nummerierung, R‑Zacken, HRV, Atmung) → JSON über WebSocket →
 `view.js` (Ringpuffer je Gurt, gemeinsame Zeitachse, Canvas). Die Schnittstellen stehen jeweils oben in der Datei. Eine neue
 Darstellung ist ein Eintrag in `PANELS` in `web/view.js`. Neue Texte kommen in beide Sprachen von `web/i18n.json`; Fehler aus
 dem Server sind `Problem("code", …)` mit einem Text `problem.code` dort. Die 16 Farben stehen als `--c0` … `--c15` (hell/dunkel) in `style.css`.
@@ -106,9 +153,9 @@ veraltete Geräteeinträge); nach 3 Fehlversuchen Meldung und weiter mit wachsen
 
 ## Testen
 
-`sh test.sh` (etwa 5 s, kein Bluetooth nötig). Geprüft werden Datenformate, Lücken‑Nummerierung, Verbindungslogik gegen einen
+`sh test.sh` (etwa 8 s, kein Bluetooth nötig). Geprüft werden Datenformate, Lücken‑Nummerierung, Verbindungslogik gegen einen
 nachgebauten Bluetooth‑Client, R‑Zacken (sauber, invertiert, 45–180 bpm, Rauschen, Amplitudenabfall, hohe T‑Welle, Artefakte),
-RR/RMSSD gegen Handrechnung, Fensterwechsel, Kennungen, Farbvergabe und ‑tausch, Einstellungen, HTTP‑Endpunkte und Fehler‑Codes, Vollständigkeit der Texte (jeder
+RR/RMSSD gegen Handrechnung, Atmung (Takt 6–15/min, beliebige Atemrichtung, Bewegung, Luftanhalten mit Drift, flache Atemzüge nach einem Seufzer, Lücken), Fensterwechsel, Kennungen, Farbvergabe und ‑tausch, Einstellungen, HTTP‑Endpunkte und Fehler‑Codes, Vollständigkeit der Texte (jeder
 benutzte Text in beiden Sprachen, gleiche Platzhalter, keine verwaisten), Origin‑Prüfung und WebSocket. Ausprobieren ohne Gurt: `sh run.sh --sim 3`.
 
 ## Sicherheit

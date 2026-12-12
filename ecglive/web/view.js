@@ -1,9 +1,9 @@
 // Live view at a fixed address:  /<who>/<view>?options       (the gear top left edits the options and writes them into the address)
 //   who    all (every connected strap, in connect order) | a strap's name (Kennung, e.g. p1) | a strap ID (e.g. 1496B436); any case.
 //          A name that is not connected yet shows a waiting box and fills as soon as a strap with that name streams.
-//   view   panels joined by '+', drawn top to bottom:  ecg  tacho  rmssd  bpm,  or 'all' (= ecg+tacho+rmssd with R peaks)
+//   view   panels joined by '+', drawn top to bottom:  ecg  tacho  rmssd  bpm  acc  resp,  or 'all' (= ecg+tacho+rmssd with R peaks)
 //   options  peaks=1|0 (R peaks in the ECG)   overlay=1 (all straps in one plot per panel; default: one box per strap)
-//            ecg=8 (s, 2..60)  tacho=60 (s, 10..900)  rmssd=300 (s, 30..1800)   layout=columns (boxes side by side)
+//            ecg=8 (s, 2..60)  tacho=60 (s, 10..900)  rmssd=300 (s, 30..1800)  acc=30 (s, 5..60)  resp=60 (s, 20..300)   layout=columns (boxes side by side)
 //            head=0|1 (title line)  theme=light|dark  bg=none (transparent)  gear=0 (hide the gear)  lang=de|en (else the browser's)
 // Time axis: every ECG frame carries the server's arrival time; each strap's sample index is mapped to server time (sliding minimum
 // of arrival - index/fs = lowest-latency estimate) and the page shows server time minus DELAY_S. So all straps and panels share one
@@ -20,23 +20,29 @@ const MAX_DT_S = 0.25;        // longest step of one animation frame
 const MIN_GRID_PX = 6;        // narrowest spacing (CSS px) of the fine ECG grid
 const MIN_SPAN_UV = 1200;     // ECG autoscale never zooms in further than this (keeps noise from filling the panel)
 const MIN_SPAN_RR_MS = 150;   // tachogram autoscale minimum span
+const MIN_SPAN_ACC_MG = 30;   // acceleration lanes never zoom in further than this (keeps sensor noise small)
+const ACC_AXES = ["X", "Y", "Z"];
 const EASE_PER_S = 3;         // autoscale follow speed
 const STALE_S = 4;            // no beat for this long: current values (bpm, RR, RMSSD) are not shown
-const PANEL_NAMES = ["ecg", "tacho", "rmssd", "bpm"];
+const RESP_BUFFER_S = 320;    // breathing samples kept per strap (longest breathing window + delay + margin)
+const MIN_SPAN_RESP_MG = 6;   // breathing autoscale minimum span (a calm breath moves the chest strap by a few mg)
+const PANEL_NAMES = ["ecg", "tacho", "rmssd", "bpm", "acc", "resp"];
 const PRESET_ALL = ["ecg", "tacho", "rmssd"];       // /<who>/all, with R peaks
 const WINDOWS = {             // option: [default, min, max] in seconds (label: i18n window.<option>)
-  ecg: [8, 2, 60], tacho: [60, 10, 900], rmssd: [300, 30, 1800],
+  ecg: [8, 2, 60], tacho: [60, 10, 900], rmssd: [300, 30, 1800], acc: [30, 5, 60], resp: [60, 20, 300],
 };
 
 const $ = (id) => document.getElementById(id);
 
 // ---------------------------------------------------------------------------------------------------------------------------
 // Ring buffer of one strap's samples, addressed by the server's continuous sample index. Missing samples read as NaN.
+// channels > 1: each sample is an array of that many values (ACC: x, y, z); get(i, c) reads channel c.
 class SampleBuffer {
-  constructor(fs) {
+  constructor(fs, channels = 1, seconds = BUFFER_S) {
     this.fs = fs;
-    this.size = Math.ceil(fs * BUFFER_S);
-    this.v = new Float32Array(this.size);
+    this.ch = channels;
+    this.size = Math.ceil(fs * seconds);
+    this.v = new Float32Array(this.size * channels);
     this.clear();
   }
   clear() {
@@ -47,13 +53,17 @@ class SampleBuffer {
   }
   push(i0, s) {
     if (this.empty) { this.oldest = i0; this.newest = i0 - 1; this.empty = false; }
-    for (let i = Math.max(this.newest + 1, i0 - this.size); i < i0; i++) this.v[i % this.size] = NaN;   // a gap
-    for (let k = 0; k < s.length; k++) this.v[(i0 + k) % this.size] = s[k];
+    const ch = this.ch;
+    for (let i = Math.max(this.newest + 1, i0 - this.size); i < i0; i++) this.v.fill(NaN, (i % this.size) * ch, (i % this.size) * ch + ch);  // gap
+    for (let k = 0; k < s.length; k++) {
+      const at = ((i0 + k) % this.size) * ch;
+      if (ch === 1) this.v[at] = s[k]; else for (let c = 0; c < ch; c++) this.v[at + c] = s[k][c];
+    }
     this.newest = Math.max(this.newest, i0 + s.length - 1);
     this.oldest = Math.max(this.oldest, this.newest - this.size + 1);
   }
-  get(i) {
-    return i < this.oldest || i > this.newest ? NaN : this.v[i % this.size];
+  get(i, c = 0) {
+    return i < this.oldest || i > this.newest ? NaN : this.v[(i % this.size) * this.ch + c];
   }
 }
 
@@ -259,7 +269,7 @@ class TrendPanel {
       ctx.fillText(s === 0 ? t("axis.now") : t("axis.ago", { s }), Math.max(L, xx), h - 6 * dpr);
     }
     ctx.textAlign = "right";
-    const vstep = tickStep(hi - lo, Math.max(2, Math.floor(ph / (28 * dpr))));
+    const vstep = tickStep(hi - lo, Math.max(2, Math.min(8, Math.floor(ph / (28 * dpr)))));
     for (let v = Math.ceil(lo / vstep) * vstep; v <= hi; v += vstep) {
       const yy = Math.round(y(v)) + 0.5;
       ctx.beginPath(); ctx.moveTo(L, yy); ctx.lineTo(L + pw, yy); ctx.stroke();
@@ -410,7 +420,148 @@ class BpmPanel {
   }
 }
 
-const PANELS = { ecg: EcgPanel, tacho: TachoPanel, rmssd: RmssdPanel, bpm: BpmPanel };
+// Acceleration: one lane per axis (X, Y, Z), each strap's trace centred on its own mean over the window, so the small movements
+// (breathing: a few to some tens of milli-g) show despite gravity (about 1000 mg); the lane label gives the mean and the scale.
+class AccPanel {
+  constructor(holder) {
+    this.c = new Canvas(holder);
+    this.ranges = ACC_AXES.map(() => new EasedRange());
+  }
+  draw(sts, dt, col, cfg, T) {
+    const { ctx, w, h, dpr } = this.c;
+    ctx.clearRect(0, 0, w, h);
+    const live = sts.filter((st) => st.acc.p !== null);
+    if (!live.length) {
+      ctx.textAlign = "center";
+      this.c.font(15);
+      ctx.fillStyle = col.label2;
+      ctx.fillText(t("acc.none"), w / 2, h / 2);
+      ctx.textAlign = "left";
+      return;
+    }
+    const W = cfg.acc, laneH = h / 3, L = 16 * dpr;
+    const x = (tt) => w - ((T - tt) / W) * w;
+    for (let a = 0; a < 3; a++) {
+      const top = a * laneH, mid = top + laneH / 2;
+      const stats = live.map((st) => {
+        const A = st.acc, fs = A.buf.fs;
+        const i0 = Math.max(A.buf.oldest, Math.ceil((T - W - A.off) * fs)), i1 = Math.floor(A.p);
+        let sum = 0, n = 0, mn = Infinity, mx = -Infinity;
+        for (let i = i0; i <= i1; i++) {
+          const v = A.buf.get(i, a);
+          if (Number.isNaN(v)) continue;
+          sum += v; n++;
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
+        }
+        return { st, i0, i1, mean: n ? sum / n : null, dev: n ? Math.max(mx - sum / n, sum / n - mn) : 0 };
+      });
+      const dev = Math.max(MIN_SPAN_ACC_MG / 2, ...stats.map((s) => s.dev * 1.15));
+      this.ranges[a].follow(-dev, dev, dt);
+      const half = this.ranges[a].hi;
+      const y = (v) => mid - (v / half) * (laneH / 2 - 4 * dpr);
+      ctx.strokeStyle = a ? col.gridMajor : col.gridMinor;
+      ctx.lineWidth = dpr;
+      if (a) { ctx.beginPath(); ctx.moveTo(0, Math.round(top) + 0.5); ctx.lineTo(w, Math.round(top) + 0.5); ctx.stroke(); }
+      ctx.strokeStyle = col.gridMinor;
+      ctx.beginPath(); ctx.moveTo(0, Math.round(mid) + 0.5); ctx.lineTo(w, Math.round(mid) + 0.5); ctx.stroke();
+      for (const s of stats) {
+        if (s.mean === null) continue;
+        const A = s.st.acc, fs = A.buf.fs;
+        ctx.globalAlpha = dim(s.st);
+        ctx.strokeStyle = s.st.color;
+        ctx.lineWidth = 1.5 * dpr;
+        ctx.lineJoin = "round";
+        ctx.beginPath();
+        let pen = false;
+        for (let i = s.i0; i <= s.i1; i++) {
+          const v = A.buf.get(i, a);
+          if (Number.isNaN(v)) { pen = false; continue; }
+          const px = x(A.off + i / fs), py = y(v - s.mean);
+          if (pen) ctx.lineTo(px, py); else { ctx.moveTo(px, py); pen = true; }
+        }
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+      this.c.font(12, 600);
+      ctx.fillStyle = col.label2;
+      const means = stats.filter((s) => s.mean !== null).map((s) => `${fmt(Math.round(s.mean))}`).join(" / ");
+      ctx.fillText(t("acc.lane", { axis: ACC_AXES[a], mean: means }), L, top + 16 * dpr);
+      ctx.textAlign = "right";
+      this.c.font(11);
+      ctx.fillStyle = col.label3;
+      ctx.fillText(t("acc.scale", { mg: Math.round(half) }), w - 8 * dpr, top + 14 * dpr);
+      ctx.textAlign = "left";
+    }
+  }
+}
+
+// Breathing (server: resp.py, from the acceleration): the chest's breathing movement (mg along the direction that carries it),
+// one dot per breath, and the rate per minute, or why there is none: movement (no reading possible), still learning, or no
+// breathing movement (breath held, or too shallow to see). Which end of a breath gets the dot depends on how the strap sits.
+class RespPanel extends TrendPanel {
+  draw(sts, dt, col, cfg, T) {
+    const W = cfg.resp;
+    const vis = sts.map((st) => {
+      const R = st.resp;
+      if (R.p === null) return { st, i0: 0, i1: -1 };
+      return { st, i0: Math.max(R.buf.oldest, Math.ceil((T - W - R.off) * R.buf.fs)), i1: Math.floor(R.p) };
+    });
+    let dev = 0;
+    for (const v of vis) for (let i = v.i0; i <= v.i1; i++) {
+      const x = v.st.resp.buf.get(i);
+      if (!Number.isNaN(x)) dev = Math.max(dev, Math.abs(x));
+    }
+    if (dev) this.range.follow(-Math.max(MIN_SPAN_RESP_MG / 2, dev * 1.15), Math.max(MIN_SPAN_RESP_MG / 2, dev * 1.15), dt);
+    // one strap without a rate: its state goes across the plot instead of next to the title (no room for both on a phone)
+    const wide = sts.length === 1 && RESP_STATE[sts[0].resp.state] && respText(sts[0], T) ? RESP_STATE[sts[0].resp.state][1] : null;
+    const values = wide ? [] : sts.map((st) => ({ text: respText(st, T), color: st.color })).filter((v) => v.text);
+    const f = this.frame(col, W, T, t("resp.title"), values, this.range.lo === null ? { lo: -10, hi: 10 } : this.range);
+    const { ctx, dpr, x, y, lo, hi } = f;
+    for (const v of vis) {
+      const R = v.st.resp, fs = R.buf ? R.buf.fs : 1;
+      ctx.globalAlpha = dim(v.st);
+      ctx.strokeStyle = v.st.color;
+      ctx.lineWidth = 2 * dpr;
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      let pen = false;
+      for (let i = v.i0; i <= v.i1; i++) {
+        const val = R.buf.get(i);
+        if (Number.isNaN(val)) { pen = false; continue; }
+        const px = x(R.off + i / fs), py = y(val);
+        if (pen) ctx.lineTo(px, py); else { ctx.moveTo(px, py); pen = true; }
+      }
+      ctx.stroke();
+      for (const b of R.breaths) {
+        if (b < v.i0 || b > v.i1) continue;
+        const val = R.buf.get(b);
+        if (!Number.isNaN(val)) dot(ctx, x(R.off + b / fs), y(Math.min(hi, Math.max(lo, val))), 4 * dpr, v.st.color, col.surface, 1.5 * dpr);
+      }
+    }
+    ctx.globalAlpha = 1;
+    f.done();
+    const hasAcc = sts.some((st) => st.acc.p !== null);
+    if (!vis.some((v) => v.i1 >= v.i0)) this.message(col, t(hasAcc ? "resp.wait" : "acc.none"));
+    else if (wide) this.message(col, t(wide));
+  }
+}
+
+// What the breathing panel shows for a strap at shown time T: '12 /min', the reason there is no rate, or '' (not streaming, or no
+// breathing data for STALE_S, e.g. the ACC stopped while the ECG goes on).
+function respText(st, T) {
+  const R = st.resp;
+  if (R.p === null || !st.info || st.info.state !== "streaming" || T - (R.off + R.buf.newest / R.buf.fs) > STALE_S) return "";
+  if (R.state === "rate") return t("resp.rate", { rate: fmt(Math.round(R.rate)) });
+  return RESP_STATE[R.state] ? t(RESP_STATE[R.state][0]) : "";
+}
+const RESP_STATE = {          // breathing state without a rate -> [short text next to the title, long text across the plot]
+  motion: ["resp.short.motion", "resp.state.motion"],
+  learning: ["resp.short.learning", "resp.state.learning"],
+  none: ["resp.short.none", "resp.state.none"],
+};
+
+const PANELS = { ecg: EcgPanel, tacho: TachoPanel, rmssd: RmssdPanel, bpm: BpmPanel, acc: AccPanel, resp: RespPanel };
 
 // ---------------------------------------------------------------------------------------------------------------------------
 // The view's configuration <-> its address.
@@ -654,7 +805,9 @@ function resolveColors() {
 
 function strapState(id) {
   if (!straps.has(id)) {
-    straps.set(id, { id, info: null, buf: null, beats: [], clock: new Offset(), off: null, p: null, color: null });
+    straps.set(id, { id, info: null, buf: null, beats: [], clock: new Offset(), off: null, p: null, color: null,
+      acc: { buf: null, clock: new Offset(), off: null, p: null },
+      resp: { buf: null, clock: new Offset(), off: null, p: null, breaths: [], state: null, rate: null } });
   }
   return straps.get(id);
 }
@@ -747,12 +900,35 @@ function updateHeads() {
   }
 }
 
-function forgetData(st) {
+function forgetEcg(st) {
   if (st.buf) st.buf.clear();
   st.beats = [];
   st.clock.clear();
   st.off = null;
   st.p = null;
+}
+
+function forgetAcc(st) {
+  if (st.acc.buf) st.acc.buf.clear();
+  st.acc.clock.clear();
+  st.acc.off = null;
+  st.acc.p = null;
+}
+
+function forgetResp(st) {
+  const R = st.resp;
+  if (R.buf) R.buf.clear();
+  R.clock.clear();
+  R.off = null;
+  R.p = null;
+  R.breaths = [];
+  R.state = R.rate = null;
+}
+
+function forgetData(st) {
+  forgetEcg(st);
+  forgetAcc(st);
+  forgetResp(st);
 }
 
 function onStraps(list) {
@@ -768,12 +944,37 @@ function onStraps(list) {
 function onEcg(m) {
   const st = strapState(m.id);
   if (!st.buf || st.buf.fs !== m.fs) st.buf = new SampleBuffer(m.fs);
-  if (m.reset) forgetData(st);
+  if (m.reset) forgetEcg(st);
   const wasEmpty = st.buf.empty;
   st.buf.push(m.i0, m.s);
   st.clock.add(m.t, m.t - (m.i0 + m.s.length - 1) / m.fs);      // server time of sample 0 + this frame's latency
   serverClock.add(Date.now() / 1000, Date.now() / 1000 - m.t);  // browser - server + network latency
   if (wasEmpty) updateHeads();
+}
+
+function onAcc(m) {
+  const A = strapState(m.id).acc;
+  if (!A.buf || A.buf.fs !== m.fs) A.buf = new SampleBuffer(m.fs, 3);
+  if (m.reset) forgetAcc(strapState(m.id));
+  A.buf.push(m.i0, m.s);
+  A.clock.add(m.t, m.t - (m.i0 + m.s.length - 1) / m.fs);
+}
+
+function onResp(m) {
+  const st = strapState(m.id), R = st.resp;
+  if (!R.buf || R.buf.fs !== m.fs) R.buf = new SampleBuffer(m.fs, 1, RESP_BUFFER_S);
+  if (m.reset) forgetResp(st);
+  if (m.s.length) {
+    R.buf.push(m.i0, m.s.map((v) => (v === null ? NaN : v)));
+    R.clock.add(m.t, m.t - (m.i0 + m.s.length - 1) / m.fs);
+  }
+  R.breaths.push(...m.breaths);
+  const keep = R.buf.oldest;
+  let k = 0;
+  while (k < R.breaths.length && R.breaths[k] < keep) k++;
+  if (k) R.breaths.splice(0, k);
+  R.state = m.state;
+  R.rate = m.rate;
 }
 
 function onBeats(m) {
@@ -798,6 +999,14 @@ function frame(now) {
       st.clock.step(dt);
       st.off = st.clock.value;
       st.p = st.off === null || !st.buf || st.buf.empty ? null : Math.min(st.buf.newest + 1, (T - st.off) * st.buf.fs);
+      const A = st.acc;
+      A.clock.step(dt);
+      A.off = A.clock.value;
+      A.p = A.off === null || !A.buf || A.buf.empty ? null : Math.min(A.buf.newest, (T - A.off) * A.buf.fs);
+      const R = st.resp;
+      R.clock.step(dt);
+      R.off = R.clock.value;
+      R.p = R.off === null || !R.buf || R.buf.empty ? null : Math.min(R.buf.newest, (T - R.off) * R.buf.fs);
     }
     for (const b of boxes) {
       const sts = b.ids.map((id) => straps.get(id)).filter((st) => st && st.info);
@@ -843,6 +1052,8 @@ function frame(now) {
     if (m.type === "straps") onStraps(m.straps);
     else if (m.type === "ecg") onEcg(m);
     else if (m.type === "beats") onBeats(m);
+    else if (m.type === "acc") onAcc(m);
+    else if (m.type === "resp") onResp(m);
     else if (m.type === "config") {
       serverConfig = m;
       const note = $("settings-rmssd");

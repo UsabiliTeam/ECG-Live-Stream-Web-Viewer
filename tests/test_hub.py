@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from ecglive import config
-from ecglive.hub import EcgTrack, Hub
+from ecglive.hub import SampleTrack, Hub
 from ecglive.names import Names
 from ecglive.settings import Settings
 
@@ -13,9 +13,9 @@ FS = config.ECG_FS
 NS = 1e9 / FS          # sensor ns per sample
 
 
-class EcgTrackTest(unittest.TestCase):
+class SampleTrackTest(unittest.TestCase):
     def setUp(self):
-        self.t = EcgTrack(FS)
+        self.t = SampleTrack(FS)
         self.last = 5_000_000_000
 
     def frame(self, n=73, skip_samples=0):
@@ -142,6 +142,55 @@ class HubTest(_HubBase):
         self.assertEqual([(m["id"], m["i0"], m["reset"], m["s"]) for m in e],
                          [("AAAA0001", 0, True, [1, 2, 3]), ("AAAA0001", 3, False, [4, 5, 6])])
         self.assertEqual(e[0]["fs"], FS)
+
+    async def test_acc_message_numbered_on_its_own_and_replayed(self):
+        strap = self.hub.connect("A1", "Polar H10 AAAA0001")
+        ns = 1e9 / config.ACC_FS
+        self.hub.strap_ecg(strap, 10_000_000_000, [1, 2, 3])
+        self.hub.strap_acc(strap, 10_000_000_000, [(1, -1000, 20), (2, -999, 21)])
+        self.hub.strap_acc(strap, 10_000_000_000 + round(2 * ns), [(3, -998, 22), (4, -997, 23)])
+        a = self.of("acc")
+        self.assertEqual([(m["id"], m["i0"], m["reset"], m["fs"]) for m in a],
+                         [("AAAA0001", 0, True, config.ACC_FS), ("AAAA0001", 2, False, config.ACC_FS)])
+        self.assertEqual(a[1]["s"], [[3, -998, 22], [4, -997, 23]])
+        late = []
+        self.hub.subscribe(lambda text: late.append(json.loads(text)))
+        replayed = [m for m in late if m["type"] == "acc"]
+        self.assertEqual([(m["i0"], m["reset"]) for m in replayed], [(0, True), (2, False)])
+        await self.hub.disconnect("A1")
+        self.hub.strap_acc(strap, 1, [(0, 0, 0)])                       # after removal: dropped
+        self.assertEqual(len(self.of("acc")), 2)
+
+    async def test_breathing_from_acc_numbered_timed_and_replayed(self):
+        import math
+        strap = self.hub.connect("A1", "Polar H10 AAAA0001")
+        ns, n, dec = 1e9 / config.ACC_FS, 36, config.RESP_DECIMATE
+        last = 10_000_000_000
+        frames = 84                                          # about 60 s breathing at 12/min, 10 mg along Z
+        for k in range(0, frames * n, n):
+            xyz = [(-980, 60, 170 + 5 * math.sin(2 * math.pi * 0.2 * (k + j) / config.ACC_FS)) for j in range(n)]
+            last += round(n * ns)
+            self.hub.strap_acc(strap, last, xyz)
+        r = self.of("resp")
+        self.assertTrue(r[0]["reset"])
+        self.assertFalse(any(m["reset"] for m in r[1:]))
+        i = r[0]["i0"]
+        for m in r:                                          # continuous breathing-sample count at ACC_FS / RESP_DECIMATE
+            self.assertEqual((m["i0"], m["fs"]), (i, config.ACC_FS / dec))
+            i += len(m["s"])
+        self.assertEqual(i, frames * n // dec)
+        self.assertEqual((r[-1]["state"], round(r[-1]["rate"])), ("rate", 12))
+        acc = self.of("acc")[-1]                             # t = time of the last breathing sample = of its last ACC sample
+        behind = acc["i0"] + len(acc["s"]) - i * dec         # ACC samples after it (not yet a whole breathing sample)
+        self.assertEqual(behind, 4)
+        self.assertAlmostEqual(r[-1]["t"], acc["t"] - behind / config.ACC_FS, places=3)
+        breaths = [b for m in r for b in m["breaths"]]
+        self.assertGreaterEqual(len(breaths), 9)
+        late = []
+        self.hub.subscribe(lambda text: late.append(json.loads(text)))
+        replayed = [m for m in late if m["type"] == "resp"]
+        self.assertEqual([m["i0"] for m in replayed], [m["i0"] for m in r])
+        self.assertEqual([m["reset"] for m in replayed], [True] + [False] * (len(r) - 1))
 
     async def test_ecg_after_removal_is_dropped(self):
         strap = self.hub.connect("A1", "Polar H10 AAAA0001")

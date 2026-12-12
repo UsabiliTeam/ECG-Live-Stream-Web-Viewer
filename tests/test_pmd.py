@@ -29,6 +29,33 @@ class EcgTest(unittest.TestCase):
                 pmd.parse_ecg(bad)
 
 
+class AccTest(unittest.TestCase):
+    def test_start_command_matches_polar_example(self):
+        # Polar BLE SDK example for the H10: 200 Hz, 16 bit, 8 g
+        self.assertEqual(pmd.start_acc(200, 8).hex(" "), "02 02 00 01 c8 00 01 01 10 00 02 01 08 00")
+        self.assertEqual(pmd.start_acc(50, 8)[4], 50)
+        for bad in ((30, 8), (50, 16)):
+            with self.assertRaises(ValueError):
+                pmd.start_acc(*bad)
+
+    def test_16_bit_samples(self):
+        body = b"".join(v.to_bytes(2, "little", signed=True) for v in (12, -1003, 250, -7, -998, 260))
+        frame = bytes([2]) + struct.pack("<Q", 123456789) + bytes([1]) + body
+        self.assertEqual(pmd.parse_acc(frame), (123456789, [(12, -1003, 250), (-7, -998, 260)]))
+
+    def test_8_and_24_bit_samples(self):
+        f8 = bytes([2]) + struct.pack("<Q", 1) + bytes([0]) + bytes([5, 0xFB, 0x7F])
+        self.assertEqual(pmd.parse_acc(f8)[1], [(5, -5, 127)])
+        f24 = bytes([2]) + struct.pack("<Q", 1) + bytes([2]) + b"".join(v.to_bytes(3, "little", signed=True) for v in (1, -2, 300000))
+        self.assertEqual(pmd.parse_acc(f24)[1], [(1, -2, 300000)])
+
+    def test_rejects_bad_frames(self):
+        head = bytes([2]) + struct.pack("<Q", 1)
+        for bad in (b"\x02\x00", bytes([0]) + head[1:] + b"\x01" + bytes(6), head + b"\x81" + bytes(6), head + b"\x01" + bytes(5)):
+            with self.assertRaises(ValueError):
+                pmd.parse_acc(bad)
+
+
 class CtrlTest(unittest.TestCase):
     def test_reply(self):
         self.assertEqual(pmd.parse_ctrl(bytes([0xF0, 2, 0, 0, 0])), (2, 0, 0))
