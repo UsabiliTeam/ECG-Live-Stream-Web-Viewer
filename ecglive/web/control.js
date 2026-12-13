@@ -1,10 +1,10 @@
-// Control page: connected straps (name, colour), remembered straps, scan + connect, settings, the fixed view addresses, messages.
-import { COLORS_N, colorVar, liveConnection, post, stateLevel, stateText } from "./common.js";
+// Control page: connected straps (name, colour), remembered straps, scan + connect, settings, the address builder (views and heart-rate WebSocket), messages.
+import { addressBox, COLORS_N, colorVar, liveConnection, post, stateLevel, stateText } from "./common.js";
 import { applyI18n, problemText, t } from "./i18n.js";
 
 const $ = (id) => document.getElementById(id);
 const MAX_ERRORS = 8;
-const VIEWS = ["all", "ecg", "tacho", "rmssd", "bpm", "acc", "resp"];   // the address part after /<who>/
+const PANELS = ["ecg", "tacho", "rmssd", "bpm", "acc", "resp"];   // view panels, in the order they are stacked (web/view.js)
 let straps = [];
 let known = [];
 let scan = { busy: false, scanned: false, found: [], error: null, seconds: 0 };
@@ -13,6 +13,8 @@ let picking = null;          // id of the strap whose colour palette is open
 let config = null;           // server settings (config message)
 const ourBpm = new Map();  // strap id -> latest bpm from our R peaks
 const errors = [];
+const addr = { who: "all", panels: new Set() };   // the address builder's choice
+let targetsKey = "";           // the strap choices last rendered: the list is rebuilt only when they change
 
 function el(tag, attrs = {}, ...children) {
   const e = document.createElement(tag);
@@ -104,10 +106,12 @@ function palette(s) {
   }));
 }
 
-// RMSSD window (server-wide: it changes the computed values, not just the picture).
+// RMSSD window (server-wide: it changes the computed values, not just the picture) and auto-connect.
 function renderSettings() {
   const input = $("rmssd-window");
   if (!config) return;
+  $("auto-connect").checked = config.auto_connect;
+  $("auto-connect-note").textContent = t("control.autoConnectNote", { seconds: config.auto_scan_s });
   Object.assign(input, { min: config.rmssd_window_min_s, max: config.rmssd_window_max_s });
   $("rmssd-window-note").textContent = t("control.rmssdWindowNote", { min: config.rmssd_window_min_s, max: config.rmssd_window_max_s });
   if (document.activeElement !== input) input.value = config.rmssd_window_s;
@@ -135,6 +139,7 @@ function renderScan() {
   else text = scan.found.length === 1 ? t("control.found1") : t("control.foundN", { n: scan.found.length });
   $("scan-text").textContent = text;
   $("scan-text").style.color = scan.error ? "var(--bad)" : "";
+  $("scan-auto").classList.toggle("hidden", !config?.auto_connect);
   $("connect-all").classList.toggle("hidden", scan.found.length < 2);
   $("found").replaceChildren(...scan.found.map((f) => el("div", { class: "row" },
     el("div", { class: "main" }, el("div", { class: "title" }, f.alias ? `${f.alias} · ${f.name}` : f.name),
@@ -150,19 +155,35 @@ function tickProgress() {
   requestAnimationFrame(tickProgress);
 }
 
-// One row per target: all straps, then every named strap (connected or remembered), then unnamed connected straps by ID.
-function renderAddresses() {
+// Address builder: choose a target (all straps, every named strap, unnamed connected straps by ID) and panels; shows the view's
+// address and the heart-rate WebSocket's, each with a copy button.
+function renderTargets() {
   const targets = [["all", t("control.allStraps")]];
   const seen = new Set(["all"]);
   const add = (who, label) => { if (!seen.has(who)) { seen.add(who); targets.push([who, label]); } };
   for (const s of straps) if (s.alias) add(s.alias.toLowerCase(), t("control.whoConnected", { who: s.alias }));
   for (const k of known) if (k.alias) add(k.alias.toLowerCase(), t("control.whoNotConnected", { who: k.alias }));
   for (const s of straps) if (!s.alias) add(s.id.toLowerCase(), t("control.whoNoAlias", { who: s.id }));
-  $("addresses").replaceChildren(...targets.map(([who, label]) => el("div", { class: "row" },
-    el("div", { class: "main" },
-      el("div", { class: "title" }, label),
-      el("div", { class: "links" }, ...VIEWS.map((v) =>
-        el("a", { href: `/${who}/${v}`, target: "_blank", rel: "noopener", title: `${location.origin}/${who}/${v}` }, `/${who}/${v}`)))))));
+  const key = JSON.stringify(targets);
+  if (key === targetsKey) return;              // straps messages come every second: keep the open list and the copy feedback
+  targetsKey = key;
+  if (!seen.has(addr.who)) addr.who = "all";   // the chosen strap was renamed or forgotten
+  $("addr-who").replaceChildren(...targets.map(([who, label]) => el("option", { value: who }, label)));
+  $("addr-who").value = addr.who;
+  renderAddress();
+}
+
+function renderAddress() {
+  const panels = PANELS.filter((p) => addr.panels.has(p));
+  const view = `${location.origin}/${addr.who}/${panels.length ? panels.join("+") : "all"}`;
+  const socket = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/${addr.who}/bpm`;
+  $("addr-panels").replaceChildren(...PANELS.map((p) => el("button", { type: "button", class: "chip", "aria-pressed": String(addr.panels.has(p)),
+    onclick: () => { if (!addr.panels.delete(p)) addr.panels.add(p); renderAddress(); } }, t(`panel.${p}`))));
+  const open = el("a", { class: "button", href: view, target: "_blank", rel: "noopener" }, t("control.addrOpen"));
+  const viewBox = addressBox(view);
+  viewBox.querySelector(".actions").append(open);
+  $("addr-view").replaceChildren(viewBox);
+  $("addr-socket").replaceChildren(addressBox(socket));
 }
 
 // Module scripts run after the page is parsed (and after i18n.js has loaded the texts).
@@ -180,19 +201,24 @@ function renderAddresses() {
     const v = Number(rw.value);
     if (!(await run(() => post("/api/settings", { rmssd_window_s: v }), t("control.sourceSettings")))) renderSettings();
   });
+  const ac = $("auto-connect");
+  ac.addEventListener("change", async () => {
+    if (!(await run(() => post("/api/settings", { auto_connect: ac.checked }), t("control.sourceSettings")))) renderSettings();
+  });
   document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && picking) { picking = null; renderStraps(); } });
+  $("addr-who").addEventListener("change", (ev) => { addr.who = ev.target.value; renderAddress(); });
   renderStraps();
-  renderAddresses();
+  renderTargets();
   requestAnimationFrame(tickProgress);
 
   liveConnection((m) => {
     if (m.type === "straps") {
       straps = m.straps;
       if (picking && !straps.some((x) => x.id === picking)) picking = null;
-      renderStraps(); renderAddresses();
+      renderStraps(); renderTargets();
     }
-    else if (m.type === "config") { config = m; renderSettings(); }
-    else if (m.type === "known") { known = m.known; renderKnown(); renderAddresses(); }
+    else if (m.type === "config") { config = m; renderSettings(); renderScan(); }
+    else if (m.type === "known") { known = m.known; renderKnown(); renderTargets(); }
     else if (m.type === "scan") {
       if (m.busy && !scan.busy) scanStarted = performance.now();
       scan = m;

@@ -29,6 +29,11 @@
           <div class="sub" id="rmssd-window-note"></div></div>
         <input type="number" id="rmssd-window" class="number" step="1" inputmode="numeric"> <span class="unit">s</span>
       </label>
+      <label class="row" for="auto-connect">
+        <div class="main"><div class="title" data-i18n="control.autoConnect"></div>
+          <div class="sub" id="auto-connect-note"></div></div>
+        <input type="checkbox" role="switch" id="auto-connect" class="switch">
+      </label>
     </div>
   </section>
 
@@ -42,7 +47,8 @@
     <h2 data-i18n="control.nearby"></h2>
     <div class="group">
       <div class="row">
-        <div class="main"><div class="title" id="scan-text"></div></div>
+        <div class="main"><div class="title" id="scan-text"></div>
+          <div class="sub hidden" id="scan-auto" data-i18n="control.autoOn"></div></div>
         <button id="connect-all" class="hidden" data-i18n="control.connectAll"></button>
         <button id="scan" class="primary" data-i18n="control.scan"></button>
       </div>
@@ -54,9 +60,30 @@
 
   <section>
     <h2 data-i18n="control.addresses"></h2>
-    <div class="group" id="addresses"></div>
-    <p class="footnote" data-i18n-html="control.addressesNote.html"></p>
-    <p class="footnote" data-i18n-html="control.optionsNote.html"></p>
+    <div class="group">
+      <label class="row" for="addr-who">
+        <div class="main"><div class="title" data-i18n="control.addrWho"></div></div>
+        <select id="addr-who" class="popup"></select>
+      </label>
+      <div class="row stacked">
+        <div class="title" id="addr-panels-title" data-i18n="control.addrPanels"></div>
+        <div class="chips" id="addr-panels" role="group" aria-labelledby="addr-panels-title"></div>
+      </div>
+      <div class="row stacked">
+        <div class="title" data-i18n="control.addrView"></div>
+        <div id="addr-view"></div>
+      </div>
+      <div class="row stacked">
+        <div class="title" data-i18n="control.bpmSocket"></div>
+        <div id="addr-socket"></div>
+        <div class="sub" data-i18n-html="control.bpmSocketNote.html"></div>
+      </div>
+    </div>
+    <p class="footnote" data-i18n="control.addressesNote"></p>
+    <details class="footnote more">
+      <summary data-i18n="control.optionsMore"></summary>
+      <p data-i18n-html="control.optionsNote.html"></p>
+    </details>
   </section>
 
   <section class="errors">

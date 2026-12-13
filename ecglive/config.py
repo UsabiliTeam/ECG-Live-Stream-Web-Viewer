@@ -4,6 +4,9 @@ from pathlib import Path
 # ---- web server ----
 HOST = "127.0.0.1"            # localhost only by default: plain HTTP, no login (see README "Security", docs/HANDBUCH.md "Sicherheit")
 PORT = 8130
+BPM_WS_ORIGINS = ("http://localhost:8000", "http://127.0.0.1:8000")   # web pages of another origin (here: the slide deck served by
+                               # Hearts_in_Tune_web tools/serve.py) that may read the heart-rate WebSocket /ws/<who>/bpm. Only that
+                               # read-only socket: control and the full data stream stay same-origin. More with --allow-origin.
 
 # ---- storage ----
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"          # not in git
@@ -13,6 +16,7 @@ COLORS_N = 16                                # strap colours to choose from (web
 
 # ---- Polar H10 ----
 H10_NAME_PREFIX = "Polar H10"  # advertised name of the straps we list
+MAX_STRAPS = 4                 # real straps connected at once (more make the Bluetooth links unstable); simulated ones do not count
 ECG_FS = 130                   # Hz, the only ECG rate the H10 offers
 
 # ---- Bluetooth timing ----
@@ -28,6 +32,8 @@ CTRL_TIMEOUT_S = 4.0           # answer to a PMD control command
 STREAM_RETRY_S = 2.0           # a refused ECG or ACC start is requested again this often
 NO_DATA_S = 3.0                # connected but no ECG for this long -> state 'noData'
 DISCONNECT_TIMEOUT_S = 3.0     # a disconnect on shutdown is abandoned after this
+AUTO_SCAN_PAUSE_S = 10.0       # auto-connect (setting): pause between two background scans (each SCAN_S long); keeps the radio
+                               # free for the streaming straps most of the time
 
 # ---- respiration from acceleration (resp.py), tuned on a guided breathing course (6-15 / min, breath hold, talking, walking) ----
 RESP_DECIMATE = 5              # ACC samples averaged into one respiration sample (50 Hz -> 10 Hz)
@@ -76,6 +82,8 @@ RMSSD_WINDOW_S = 30.0          # RMSSD over the beats of the last 30 s (ultra-sh
 RMSSD_WINDOW_MIN_S, RMSSD_WINDOW_MAX_S = 10.0, 300.0   # range of the setting
 RMSSD_MIN_DIFFS = 10           # ... and only with at least this many successive differences
 BPM_BEATS = 5                  # heart rate = mean of the last 5 accepted RRs
+BPM_STALE_S = 4.0              # bpm WebSocket: no accepted beat for this long (or the strap stops streaming) -> bpm null
+BPM_CHECK_S = 1.0              # ... checked this often
 
 # ---- live clients ----
 HISTORY_ACC_S = 60.0           # acceleration replayed to a newly opened view

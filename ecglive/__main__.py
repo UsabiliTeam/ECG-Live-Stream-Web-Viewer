@@ -1,4 +1,4 @@
-"""Start the server:  .venv/bin/python -m ecglive [--port 8130] [--host 127.0.0.1] [--sim N]"""
+"""Start the server:  .venv/bin/python -m ecglive [--port 8130] [--host 127.0.0.1] [--sim N] [--allow-origin URL ...]"""
 import argparse
 import errno
 import logging
@@ -10,7 +10,7 @@ from . import __version__, config
 from .hub import Hub
 from .names import Names
 from .settings import Settings
-from .server import make_app
+from .server import check_origins, make_app
 
 
 def main():
@@ -18,9 +18,16 @@ def main():
     p.add_argument("--host", default=config.HOST, help=f"address to listen on (default {config.HOST}: this computer only)")
     p.add_argument("--port", type=int, default=config.PORT)
     p.add_argument("--sim", type=int, default=0, metavar="N", help="add N simulated straps (marked as simulated everywhere)")
+    p.add_argument("--allow-origin", action="append", default=[], metavar="URL",
+                   help="another web page that may read the heart-rate WebSocket /ws/<who>/bpm, e.g. http://localhost:9000 "
+                        f"(repeatable; always allowed: {', '.join(config.BPM_WS_ORIGINS)})")
     a = p.parse_args()
     if a.sim < 0:
         p.error("--sim must be >= 0")
+    try:
+        bpm_origins = check_origins([*config.BPM_WS_ORIGINS, *a.allow_origin])
+    except ValueError as e:
+        p.error(str(e))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     log = logging.getLogger("ecglive")
     if a.host not in ("127.0.0.1", "localhost", "::1"):
@@ -34,7 +41,8 @@ def main():
 
     async def on_startup(_app):
         hub.add_sim(a.sim)
-    app = make_app(hub)
+    app = make_app(hub, bpm_origins)
+    log.info("heart-rate WebSocket also readable from: %s", ", ".join(sorted(bpm_origins)))
     app.on_startup.append(on_startup)
     ready = f"ecglive {__version__}: open http://{'localhost' if a.host == '127.0.0.1' else a.host}:{a.port}/"
     try:

@@ -1,4 +1,4 @@
-# EKG Live (ecglive) · v0.5.0 · Handbuch
+# EKG Live (ecglive) · v0.6.0 · Handbuch
 
 Zeigt das EKG von einem oder mehreren Polar‑H10‑Brustgurten live im Browser, für Demonstrationen im Hörsaal: rohes EKG, erkannte
 R‑Zacken, Tachogramm (RR‑Intervalle), RMSSD, Herzfrequenz, die Beschleunigung des Gurts (ACC) und daraus die Atmung. Ein Python‑Prozess verbindet sich per Bluetooth mit den Gurten und
@@ -19,6 +19,7 @@ das Terminal: erlauben (Systemeinstellungen > Datenschutz & Sicherheit > Bluetoo
 | `--sim N` | N simulierte Gurte (64, 73, 82 … bpm, Atmung 12/min: moduliert die RR‑Intervalle und bewegt die Beschleunigung). Überall als „simuliert“ markiert. |
 | `--port 8130` | Port |
 | `--host 127.0.0.1` | Nur dieser Rechner (Standard). `0.0.0.0` öffnet für das Netz, siehe Sicherheit. |
+| `--allow-origin URL` | Eine weitere Webseite darf den Herzfrequenz‑WebSocket lesen, z. B. `http://localhost:9000` (mehrfach möglich). Immer erlaubt: `config.BPM_WS_ORIGINS`, derzeit `http://localhost:8000` und `http://127.0.0.1:8000` (die Präsentation aus Hearts_in_Tune_web). |
 
 ## Ablauf für die Vorlesung
 
@@ -32,6 +33,14 @@ das Terminal: erlauben (Systemeinstellungen > Datenschutz & Sicherheit > Bluetoo
 3. In der Vorlesung: Server starten, auf der Steuerseite die gespeicherten Gurte mit „Verbinden“ koppeln (ohne neue Suche).
    Seiten, die schon offen sind, füllen sich von selbst, sobald der Gurt mit ihrer Kennung sendet.
 
+**Automatisch verbinden** (Steuerseite > Einstellungen, bleibt über Neustarts gespeichert): Der Server sucht dann im Hintergrund
+alle 15 s nach Polar H10 in Reichweite (5 s Suche, 10 s Pause: `config.SCAN_S`, `AUTO_SCAN_PAUSE_S`) und verbindet jeden Gurt, der
+noch nicht verbunden ist – praktisch, wenn in der Vorlesung Gurte ausgegeben werden: Gurt anfeuchten, anlegen, er erscheint von
+selbst. Ein Gurt, den man von Hand trennt, bleibt getrennt (er steht weiter unter „Gurte in der Nähe“), bis man ihn von Hand
+verbindet oder die Einstellung aus- und wieder einschaltet. Höchstens 4 echte Gurte gleichzeitig (`config.MAX_STRAPS`), damit die
+Bluetooth‑Verbindungen stabil bleiben, auch beim Verbinden von Hand; simulierte zählen nicht mit. Ist die Grenze erreicht, kommt
+eine Meldung; wird ein Platz frei, verbindet das automatische Verbinden den nächsten Gurt. Achtung: verbunden wird *jeder* H10 in Reichweite, auch einer, der gerade mit einem Handy läuft.
+
 ## Feste Adressen
 
 Schema: **`/<wer>/<darstellung>?optionen`**
@@ -42,7 +51,25 @@ Schema: **`/<wer>/<darstellung>?optionen`**
 | `darstellung` | `ecg` rohes EKG · `tacho` Tachogramm · `rmssd` RMSSD‑Verlauf · `bpm` große Herzfrequenz · `acc` Beschleunigung X/Y/Z · `resp` Atmung · `all` = `ecg+tacho+rmssd` mit R‑Zacken. Kombinierbar mit `+`, Reihenfolge = von oben nach unten, z. B. `/p1/ecg+bpm` |
 | Optionen | `peaks=1`/`0` (R‑Zacken im EKG; bei `all` an, sonst aus) · `overlay=1` (alle Gurte in einem Plot je Darstellung; sonst je Gurt ein Kasten) · `ecg=8` (s EKG, 2–60) · `tacho=60` (s, 10–900) · `rmssd=300` (s Verlauf, 30–1800) · `acc=30` (s Beschleunigung, 5–60) · `resp=60` (s Atmung, 20–300) · `layout=columns` (Kästen nebeneinander) · `theme=dark`/`light` · `bg=none` (transparent) · `head=0`/`1` (Titelzeile) · `gear=0` (Zahnrad ausblenden) · `lang=de`/`en` (Sprache, sonst wie Browser) |
 
-`/p1` allein leitet auf `/p1/all` um. `/` ist die Steuerseite (Gurte suchen, verbinden, benennen, trennen; Liste aller festen Adressen).
+**Nur die Herzfrequenz (WebSocket):** `ws://localhost:8130/ws/<wer>/bpm`, `wer` wie oben (`all` = alle Gurte über einen
+Socket). Auf der Steuerseite unter „Adressen für Folien und Programme“ Gurt wählen und kopieren. Eine Nachricht pro angenommenem Herzschlag, z. B. `{"id": "p1", "bpm": 72}`: `id` ist die Kennung, ohne Kennung die
+Gurt‑ID; `bpm` ist dieselbe Zahl wie in der Darstellung `bpm` (Mittel der letzten 5 angenommenen RR‑Intervalle, gerundet). Beim
+Öffnen kommt zuerst je verbundenem Gurt der aktuelle Wert. `"bpm": null` heißt „kein aktueller Wert“ und kommt einmal, wenn der Gurt
+nicht mehr sendet, getrennt wird oder 4 s lang kein angenommener Schlag kam (`config.BPM_STALE_S`). Wie die Ansichten wartet der
+Socket auf Gurte, die noch nicht verbunden sind. Ausprobieren:
+
+```sh
+.venv/bin/python - <<'EOF'
+import asyncio, aiohttp
+async def main():
+    async with aiohttp.ClientSession() as s, s.ws_connect("ws://localhost:8130/ws/all/bpm") as ws:
+        async for m in ws:
+            print(m.data)
+asyncio.run(main())
+EOF
+```
+
+`/p1` allein leitet auf `/p1/all` um. `/` ist die Steuerseite (Gurte suchen, verbinden, benennen, trennen; Adressen zusammenstellen: Gurt wählen, Darstellungen antippen, Ansichts‑ und WebSocket‑Adresse kopieren oder öffnen).
 Das Zahnrad schreibt jede Änderung sofort in die Adresse (nur Abweichungen vom Standard); gespeichert wird im Browser nichts, die
 Adresse ist die Einstellung. Ungültige Teile der Adresse werden oben auf der Seite rot genannt.
 
@@ -138,12 +165,12 @@ ecglive/
   hrv.py        RR, Artefakte, RMSSD, bpm, reine Logik
   resp.py       Atmung aus der Beschleunigung (Bewegungsprüfung, Atemrichtung, Atemzüge, Frequenz), reine Logik
   names.py      Kennungen, Farben und gespeicherte Gurte (data/names.json)
-  settings.py   serverweite Einstellungen, derzeit das RMSSD‑Fenster (data/settings.json)
+  settings.py   serverweite Einstellungen: RMSSD‑Fenster, automatisch verbinden (data/settings.json)
   jsonfile.py   JSON laden / atomar speichern
   problems.py   Meldungen an die Seiten als Code + Werte (Problem); den Text wählt die Seite in ihrer Sprache
   hub.py        verwaltet die Gurte, nummeriert die EKG‑ und ACC‑Werte (SampleTrack), R‑Zacken und Atmung pro Gurt, Vorlauf für neue Seiten,
-                verteilt Nachrichten an die Browser
-  server.py     aiohttp: Seiten, JSON‑API, WebSocket /ws
+                verteilt Nachrichten an die Browser; Hintergrundsuche fürs automatische Verbinden; bpm‑Feed
+  server.py     aiohttp: Seiten, JSON‑API, WebSocket /ws (alles) und /ws/<wer>/bpm (nur Herzfrequenz)
   record.py     Aufnahme‑Werkzeug: schreibt die Nachrichten eines laufenden Servers als JSON‑Zeilen (python -m ecglive.record)
   __main__.py   Kommandozeile
   web/          control.html/js (Steuerung), view.html/js (Ansichten), common.js, style.css,
@@ -164,14 +191,19 @@ veraltete Geräteeinträge); nach 3 Fehlversuchen Meldung und weiter mit wachsen
 
 `sh test.sh` (etwa 10 s, kein Bluetooth nötig). Geprüft werden Datenformate, Lücken‑Nummerierung, Verbindungslogik gegen einen
 nachgebauten Bluetooth‑Client, R‑Zacken (sauber, invertiert, 45–180 bpm, Rauschen, Amplitudenabfall, hohe T‑Welle, Artefakte),
-RR/RMSSD gegen Handrechnung, Atmung (Takt 6–15/min, beliebige Atemrichtung, Bewegung, Luftanhalten mit Drift, flache Atemzüge nach einem Seufzer, Lücken), Fensterwechsel, Kennungen, Farbvergabe und ‑tausch, Einstellungen, HTTP‑Endpunkte und Fehler‑Codes, Vollständigkeit der Texte (jeder
+RR/RMSSD gegen Handrechnung, Atmung (Takt 6–15/min, beliebige Atemrichtung, Bewegung, Luftanhalten mit Drift, flache Atemzüge nach einem Seufzer, Lücken), Fensterwechsel, Kennungen, Farbvergabe und ‑tausch, Einstellungen, automatisches Verbinden (Runden, von Hand getrennte Gurte, Abschalten während einer Suche), bpm‑Feed (pro Schlag, null bei Ende, Filter nach Kennung/ID), HTTP‑Endpunkte und Fehler‑Codes, Vollständigkeit der Texte (jeder
 benutzte Text in beiden Sprachen, gleiche Platzhalter, keine verwaisten), Origin‑Prüfung und WebSocket. Ausprobieren ohne Gurt: `sh run.sh --sim 3`.
 
 ## Sicherheit
 
 - Standardmäßig nur `127.0.0.1`. Jede Anfrage mit `Origin`‑Header muss vom eigenen Server stammen, POSTs müssen JSON sein:
   andere Webseiten im selben Browser können die Gurte nicht steuern. Die Ansichten dürfen in iframes eingebettet werden.
+  Ausnahme nur für den Lese‑Socket `/ws/<wer>/bpm`: Ihn dürfen auch die Webseiten aus `config.BPM_WS_ORIGINS` und
+  `--allow-origin` öffnen (z. B. die Präsentation auf Port 8000). Steuerung und der volle Datenstrom `/ws` bleiben dem eigenen
+  Server vorbehalten. `localhost` und `127.0.0.1` zählen als verschiedene Origins; eine als Datei geöffnete Seite (`Origin: null`)
+  wird nie zugelassen. Programme ohne `Origin` (Skripte) dürfen lesen.
+- Automatisch verbinden koppelt jeden Polar H10 in Funkreichweite, auch fremde. Nur einschalten, wenn das gewollt ist.
 - **Bekannte Abkürzung:** kein Login, kein TLS. Mit `--host 0.0.0.0` kann jeder im Netz zusehen und Gurte trennen (Warnung im Log).
-- Der Server speichert und loggt keine Messwerte (nur das Aufnahme‑Werkzeug, wenn man es startet); `data/` enthält nur Kennungen, Farben, Gurt‑Adressen und das RMSSD‑Fenster.
+- Der Server speichert und loggt keine Messwerte (nur das Aufnahme‑Werkzeug, wenn man es startet); `data/` enthält nur Kennungen, Farben, Gurt‑Adressen und die Einstellungen.
 
 Die vorherige Version (PyQt‑Aufnahme‑App für die Atemstudie) liegt als `../TEX_old_2026-12-12.tar.gz`.

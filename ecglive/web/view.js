@@ -8,7 +8,7 @@
 // Time axis: every ECG frame carries the server's arrival time; each strap's sample index is mapped to server time (sliding minimum
 // of arrival - index/fs = lowest-latency estimate) and the page shows server time minus DELAY_S. So all straps and panels share one
 // time axis: R peaks of two straps on one body line up, and the right edge of every panel is the same moment.
-import { colorVar, liveConnection, resolveColor, stateLevel, stateText } from "./common.js";
+import { addressBox, colorVar, liveConnection, resolveColor, stateLevel, stateText } from "./common.js";
 import { applyI18n, browserLang, fmt, LANG_NAMES, LANGS, lang, t } from "./i18n.js";
 
 const BUFFER_S = 90;          // ECG samples kept per strap (longest ECG window + delay + margin)
@@ -690,22 +690,7 @@ function buildSettings() {
     [["", t("settings.themeSystem")], ["light", t("settings.themeLight")], ["dark", t("settings.themeDark")]]);
   const langLabel = options("lang", t("settings.lang"), cfg.lang,
     [["", `${t("settings.langBrowser")}`], ...LANGS.map((l) => [l, LANG_NAMES[l]])]);
-  const code = el("code", "", location.origin + addressOf(cfg));
-  code.id = "settings-address";
-  const copy = el("button", "", t("settings.copy"));
-  copy.type = "button";
-  copy.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(code.textContent);
-      copy.textContent = t("settings.copied");
-    } catch {
-      getSelection().selectAllChildren(code);
-      copy.textContent = t("settings.selected");
-    }
-    setTimeout(() => { copy.textContent = t("settings.copy"); }, 1500);
-  });
-  const address = el("div", "address");
-  address.append(code, copy);
+  const address = addressBox(location.origin + addressOf(cfg), "settings-address");
   const reset = el("button", "", t("settings.reset"));
   reset.type = "button";
   reset.addEventListener("click", () => { history.replaceState(null, "", `/${cfg.who}/${cfg.panels.join("+")}`); reconfigure(readConfig()); buildSettings(); });

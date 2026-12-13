@@ -222,6 +222,193 @@ class HubTest(_HubBase):
         self.assertEqual(len(self.msgs), n)
 
 
+class HubAutoConnectTest(_HubBase):
+    """Auto-connect, driven round by round (hub.auto_round) and through the background task."""
+
+    def connected(self):
+        return sorted(self.hub.straps)
+
+    async def test_round_connects_every_new_strap(self):
+        self.found.append({"name": "Polar H10 BBBB0002", "address": "B2", "rssi": -70})
+        await self.hub.auto_round()
+        self.assertEqual(self.connected(), ["A1", "B2"])
+        self.assertTrue(all(s.started for s in self.hub.straps.values()))
+        await self.hub.auto_round()                                          # nothing new: nothing changes
+        self.assertEqual(self.connected(), ["A1", "B2"])
+
+    async def test_strap_disconnected_by_hand_stays_disconnected(self):
+        await self.hub.auto_round()
+        await self.hub.disconnect("A1")
+        await self.hub.auto_round()
+        self.assertEqual(self.connected(), [])
+        self.assertEqual(self.of("scan")[-1]["found"][0]["address"], "A1")  # still offered for connecting by hand
+        self.hub.set_auto_connect(True)                                     # switching it on again: connect all
+        self.hub.set_auto_connect(False)
+        await self.hub.auto_round()
+        self.assertEqual(self.connected(), ["A1"])
+
+    async def test_connect_by_hand_lifts_the_skip(self):
+        await self.hub.auto_round()
+        await self.hub.disconnect("A1")
+        self.hub.connect("A1", "Polar H10 AAAA0001")
+        await self.hub.disconnect("A1")                                     # by hand again: skipped again
+        await self.hub.auto_round()
+        self.assertEqual(self.connected(), [])
+
+    async def test_scan_error_connects_nothing(self):
+        async def broken():
+            raise TimeoutError("x")
+        self.hub._scan_fn = broken
+        await self.hub.auto_round()
+        self.assertEqual(self.connected(), [])
+        self.assertEqual(self.of("scan")[-1]["error"]["code"], "bluetooth_timeout")
+
+    async def test_at_most_max_straps_and_said_once(self):
+        self.found[:] = [{"name": f"Polar H10 CCCC000{k}", "address": f"C{k}", "rssi": -60} for k in range(config.MAX_STRAPS + 3)]
+        self.hub.add_sim(2)                                                 # simulated straps do not count
+        await self.hub.auto_round()
+        await self.hub.auto_round()
+        real = [a for a, s in self.hub.straps.items() if not s.simulated]
+        self.assertEqual(len(real), config.MAX_STRAPS)
+        errs = self.of("error")
+        self.assertEqual([(e["code"], e["params"]) for e in errs], [("too_many_straps", {"max": config.MAX_STRAPS})])
+        await self.hub.disconnect(real[0])                                  # a place is free again ...
+        await self.hub.auto_round()
+        self.assertEqual(sum(not s.simulated for s in self.hub.straps.values()), config.MAX_STRAPS)   # ... and taken
+        self.assertEqual(len(self.of("error")), 2)                          # full again: said again, once
+
+    async def test_setting_runs_and_stops_the_background_scans(self):
+        import asyncio
+        from unittest import mock
+        scans = []
+
+        async def scan():
+            scans.append(1)
+            await asyncio.sleep(0.05)
+            return list(self.found)
+        self.hub._scan_fn = scan
+        with mock.patch.object(config, "AUTO_SCAN_PAUSE_S", 0.01):
+            self.hub.start()
+            self.assertFalse(self.settings.auto_connect)
+            await asyncio.sleep(0.1)
+            self.assertEqual(scans, [])                                      # off by default
+            self.hub.set_auto_connect(True)
+            self.assertTrue(self.of("config")[-1]["auto_connect"])
+            await asyncio.sleep(0.2)
+            self.assertEqual(self.connected(), ["A1"])
+            self.assertGreaterEqual(len(scans), 2)                           # keeps scanning
+            self.hub.set_auto_connect(False)
+            await asyncio.sleep(0.1)
+            n = len(scans)
+            await asyncio.sleep(0.1)
+            self.assertEqual(len(scans), n)                                  # stopped
+        self.assertFalse(Settings(self.settings.path).auto_connect)          # saved
+        await self.hub.close()
+
+    async def test_switching_off_during_a_scan_ends_it(self):
+        import asyncio
+        started = asyncio.Event()
+
+        async def endless():
+            started.set()
+            await asyncio.Event().wait()
+        self.hub._scan_fn = endless
+        self.hub.set_auto_connect(True)
+        await started.wait()
+        self.assertTrue(self.of("scan")[-1]["busy"])
+        self.hub.set_auto_connect(False)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertFalse(self.of("scan")[-1]["busy"])                        # not left 'busy': the scan button works again
+
+    async def test_setting_on_at_start_scans_at_once(self):
+        import asyncio
+        self.settings.set_auto_connect(True)
+        self.hub.start()
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.connected(), ["A1"])
+        await self.hub.close()
+        self.assertEqual(self.connected(), [])
+
+    async def test_validation(self):
+        for bad in (1, "true", None):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.hub.set_auto_connect(bad)
+
+
+class HubBpmFeedTest(_HubBase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.feed = []
+        self.hub.subscribe_bpm(lambda names, text: self.feed.append((names, json.loads(text))))
+
+    def stream(self, strap, seconds, bpm=70.0):
+        strap.state = "streaming"
+        for last_ns, s in sim_frames(seconds, bpm):
+            self.hub.strap_ecg(strap, last_ns, s)
+
+    async def test_one_message_per_accepted_beat(self):
+        strap = self.hub.connect("A1", "Polar H10 AAAA0001")
+        self.stream(strap, 20)
+        beats = [b for m in self.of("beats") for b in m["beats"]]
+        expect = [round(b["bpm"]) for b in beats if b["ok"] and b["bpm"] is not None]
+        self.assertGreater(len(expect), 15)
+        self.assertEqual([m for _n, m in self.feed], [{"id": "AAAA0001", "bpm": v} for v in expect])
+        self.assertTrue(all(abs(v - 70) <= 3 for v in expect))
+        self.assertEqual(self.feed[0][0], {"aaaa0001"})
+
+    async def test_alias_is_the_id_and_matches(self):
+        strap = self.hub.connect("A1", "Polar H10 AAAA0001")
+        self.hub.set_alias("AAAA0001", "Robert")
+        self.stream(strap, 6)
+        names, msg = self.feed[-1]
+        self.assertEqual(msg["id"], "Robert")
+        self.assertEqual(names, {"aaaa0001", "robert"})
+
+    async def test_null_when_the_strap_stops(self):
+        strap = self.hub.connect("A1", "Polar H10 AAAA0001")
+        self.stream(strap, 6)
+        strap.state = "noData"
+        self.hub.strap_changed(strap)
+        self.hub.strap_changed(strap)                                       # said once only
+        self.assertEqual([m["bpm"] for _n, m in self.feed].count(None), 1)
+        self.assertIsNone(self.feed[-1][1]["bpm"])
+
+    async def test_null_when_disconnected(self):
+        strap = self.hub.connect("A1", "Polar H10 AAAA0001")
+        self.stream(strap, 6)
+        await self.hub.disconnect("A1")
+        self.assertEqual(self.feed[-1][1], {"id": "AAAA0001", "bpm": None})
+
+    async def test_null_when_beats_stop(self):
+        import time
+        strap = self.hub.connect("A1", "Polar H10 AAAA0001")
+        self.stream(strap, 6)
+        n = len(self.feed)
+        self.hub.check_bpm(time.monotonic())
+        self.assertEqual(len(self.feed), n)                                  # current: nothing to say
+        self.hub.check_bpm(time.monotonic() + config.BPM_STALE_S + 0.1)
+        self.assertEqual(self.feed[-1][1]["bpm"], None)
+        self.hub.check_bpm(time.monotonic() + 2 * config.BPM_STALE_S)
+        self.assertEqual(len(self.feed), n + 1)                              # once
+
+    async def test_new_subscriber_gets_current_values(self):
+        strap = self.hub.connect("A1", "Polar H10 AAAA0001")
+        self.hub.connect("B2", "Polar H10 BBBB0002")
+        self.stream(strap, 6)
+        late = []
+        self.hub.subscribe_bpm(lambda names, text: late.append(json.loads(text)))
+        self.assertEqual(late, [{"id": "AAAA0001", "bpm": self.feed[-1][1]["bpm"]}, {"id": "BBBB0002", "bpm": None}])
+
+    async def test_broken_subscriber_does_not_stop_others(self):
+        def broken(_n, _t):
+            raise RuntimeError("boom")
+        self.hub.subscribe_bpm(broken)
+        strap = self.hub.connect("A1", "Polar H10 AAAA0001")
+        self.stream(strap, 6)
+        self.assertTrue(self.feed)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -339,6 +526,16 @@ class HubColorTest(_HubBase):
         self.hub.add_sim(config.COLORS_N)
         with self.assertRaises(ValueError):
             self.hub.add_sim(1)
+
+    async def test_at_most_max_real_straps_by_hand(self):
+        for k in range(config.MAX_STRAPS):
+            self.hub.connect(f"C{k}", f"Polar H10 CCCC000{k}")
+        with self.assertRaises(ValueError) as cm:
+            self.hub.connect("D1", "Polar H10 DDDD0001")
+        self.assertEqual((cm.exception.code, cm.exception.params), ("too_many_straps", {"max": config.MAX_STRAPS}))
+        self.assertNotIn("DDDD0001", {k["id"] for k in self.names.known()})   # regression: a refused strap was remembered
+        self.assertIs(self.hub.connect("C0", "Polar H10 CCCC0000"), self.hub.straps["C0"])   # already connected: still fine
+        self.hub.add_sim(1)                                                 # simulated: no Bluetooth link, allowed
 
 
 class HubSettingsTest(_HubBase):

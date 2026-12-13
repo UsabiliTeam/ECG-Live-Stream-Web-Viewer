@@ -1,4 +1,4 @@
-// Shared by both pages: the live connection, strap colours, state texts and the JSON POST helper.
+// Shared by both pages: the live connection, strap colours, state texts, the JSON POST helper and copyable addresses.
 import { problemText, t } from "./i18n.js";
 
 const STATES = ["connecting", "streaming", "noData", "disconnected"];
@@ -42,6 +42,35 @@ export function liveConnection(onMessage, onStatus) {
     ws.onclose = () => { onStatus(false); setTimeout(open, 1000); };
   }
   open();
+}
+
+// A copyable address: <div class="address"><code>text</code><span class="actions"><button>Copy</button></span></div>; more buttons
+// may be appended to .actions (they wrap together on narrow screens). Without clipboard access (e.g. plain HTTP from another
+// computer) the text is selected instead, for Cmd+C.
+export function addressBox(text, id) {
+  const code = document.createElement("code");
+  code.textContent = text;
+  if (id) code.id = id;
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.textContent = t("settings.copy");
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      copy.textContent = t("settings.copied");
+    } catch {
+      getSelection().selectAllChildren(code);
+      copy.textContent = t("settings.selected");
+    }
+    setTimeout(() => { copy.textContent = t("settings.copy"); }, 1500);
+  });
+  const actions = document.createElement("span");
+  actions.className = "actions";
+  actions.append(copy);
+  const box = document.createElement("div");
+  box.className = "address";
+  box.append(code, actions);
+  return box;
 }
 
 // POST JSON; -> the reply. A failure throws an Error whose message is the problem's text in the page language

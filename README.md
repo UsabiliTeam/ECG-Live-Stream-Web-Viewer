@@ -36,6 +36,12 @@ sh run.sh --sim 3    # no straps at hand: three simulated straps
 Then open <http://localhost:8130/>. The first time, macOS asks whether the terminal may use Bluetooth; allow it. On the control
 page you can scan for straps, connect them, and give each one a name (e.g. `p1`) and one of 16 colours.
 
+**Connect automatically** (settings on the control page): the server then scans in the background every 15 s and connects every
+Polar H10 in range that is not connected yet (at most 4 at a time, `MAX_STRAPS` in `config.py`, so the Bluetooth links stay
+stable), e.g. when you hand out straps in a lecture. A strap you disconnect by hand stays
+disconnected until you connect it again or switch the setting on again. It connects *any* H10 in range, so switch it on only when
+you mean to.
+
 ## Fixed addresses
 
 ```
@@ -48,7 +54,13 @@ page you can scan for straps, connect them, and give each one a name (e.g. `p1`)
 | `panels` | `ecg` `tacho` `rmssd` `bpm` `acc` `resp`, joined with `+` (top to bottom), or `all` (= `ecg+tacho+rmssd` with R peaks) |
 | options | `overlay=1` all straps in one plot · `peaks=1` R peaks · `ecg=8`, `tacho=60`, `rmssd=300`, `acc=30`, `resp=60` time windows in s · `layout=columns` · `theme=dark` · `bg=none` transparent · `head=0` · `gear=0` · `lang=de` |
 
-Examples: `/p1/all`, `/all/ecg+resp?overlay=1`, `/p1/bpm?bg=none&theme=dark`. You do not need to write these by hand: the gear
+Examples: `/p1/all`, `/all/ecg+resp?overlay=1`, `/p1/bpm?bg=none&theme=dark`.
+
+**Heart rate for other programs:** the WebSocket `ws://localhost:8130/ws/<who>/bpm` (`who` as above, `all` for every strap) sends
+one message per accepted heartbeat, e.g. `{"id": "p1", "bpm": 72}`: `id` is the strap's name (else its ID), `bpm` the same value as
+the `bpm` panel. `"bpm": null` means no current value (the strap stopped, was disconnected or had no accepted beat for 4 s). On
+opening, each connected strap's current value comes first. On the control page, *Addresses for slides and programs* builds
+both addresses: choose a strap (and panels), then *Copy*. You do not need to write these by hand: the gear
 at the top left of every view changes the settings live and gives you the address to copy.
 
 ## Recording use cases
@@ -106,6 +118,10 @@ Code layout and module interfaces: see [docs/HANDBUCH.md](docs/HANDBUCH.md#aufba
 
 - The server listens on `127.0.0.1` only, by default.
 - There is no login and no TLS. With `--host 0.0.0.0`, anyone on the network can watch and disconnect straps.
+- Requests from other websites are refused (Origin check). One exception: the read-only heart-rate WebSocket may also be read by
+  the pages listed in `BPM_WS_ORIGINS` in [`ecglive/config.py`](ecglive/config.py) (default: a slide deck on `localhost:8000`) and
+  by any added with `--allow-origin http://localhost:9000`. Control and the full data stream stay same-origin. Scripts without an
+  Origin header may read it.
 - The server stores and logs no measurements (only the recorder writes them, when you start it). `data/` holds only strap names, colours, addresses and settings, and is not in the repository.
 
 ECG Live is a teaching tool, not a medical device.

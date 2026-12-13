@@ -7,6 +7,8 @@
   --label-3: light-dark(rgba(60, 60, 67, .3), rgba(235, 235, 245, .3));
   --accent: light-dark(#007aff, #0a84ff); --on-accent: #ffffff;
   --ok: light-dark(#34c759, #30d158); --warn: light-dark(#ff9500, #ff9f0a); --bad: light-dark(#ff3b30, #ff453a);
+  --fill: light-dark(rgba(120, 120, 128, .2), rgba(120, 120, 128, .36));   /* track of a switch that is off (Apple systemFill) */
+  --thumb: #ffffff;
   --grid-minor: light-dark(rgba(60, 60, 67, .07), rgba(235, 235, 245, .06));
   --grid-major: light-dark(rgba(60, 60, 67, .16), rgba(235, 235, 245, .14));
   /* the 16 strap colours (index = names.json "color"); each readable on light and dark surfaces */
@@ -60,7 +62,7 @@ button, .button {
 }
 button.primary, .button.primary { background: var(--accent); color: var(--on-accent); }
 button:disabled, .button.disabled { opacity: .4; cursor: default; pointer-events: none; }
-button:focus-visible, a:focus-visible, input:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .progress { height: 4px; background: var(--surface-2); border-radius: 2px; overflow: hidden; margin: 0 var(--space-4) var(--space-3); }
 .progress > div { height: 100%; width: 0; background: var(--accent); }
 .errors .row { min-height: 40px; }
@@ -70,6 +72,14 @@ input.alias::placeholder { color: var(--label-3); font-weight: 400; }
 input.number { font: inherit; width: 72px; min-height: 32px; padding: 4px 8px; border-radius: 8px; border: 0.5px solid var(--separator);
   background: var(--surface-2); color: var(--label); text-align: right; }
 .unit { color: var(--label-2); }
+/* on/off switch (Apple style): a checkbox with role="switch" */
+input.switch { appearance: none; -webkit-appearance: none; position: relative; flex: none; width: 51px; height: 31px; margin: 0;
+  border-radius: 16px; background: var(--fill); cursor: pointer; transition: background .2s; }
+input.switch::before { content: ""; position: absolute; top: 2px; left: 2px; width: 27px; height: 27px; border-radius: 50%;
+  background: var(--thumb); box-shadow: 0 3px 8px rgba(0, 0, 0, .15), 0 1px 1px rgba(0, 0, 0, .16); transition: transform .2s; }
+input.switch:checked { background: var(--ok); }
+input.switch:checked::before { transform: translateX(20px); }
+@media (prefers-reduced-motion: reduce) { input.switch, input.switch::before { transition: none; } }
 /* colour of a strap: a round button (44 pt touch target around a 24 pt dot) and its palette of 16 */
 button.swatch { min-width: 0; width: 24px; height: 24px; min-height: 0; padding: 0; border-radius: 50%; flex: none;
   box-shadow: 0 0 0 10px transparent; }
@@ -78,8 +88,23 @@ button.swatch { min-width: 0; width: 24px; height: 24px; min-height: 0; padding:
 .palette button.swatch.current { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--label); }
 .palette button.swatch.taken { box-shadow: inset 0 0 0 3px var(--surface); }
 .palette + .row { border-top: 0.5px solid var(--separator); }
-.links { display: flex; flex-wrap: wrap; gap: 2px var(--space-3); font-size: 13px; margin-top: 2px; }
-.links a { font-family: ui-monospace, "SF Mono", Menlo, monospace; min-height: 24px; display: inline-flex; align-items: center; }
+/* a copyable address (common.js addressBox): view settings, and the address builder on the control page */
+.address { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; margin-top: var(--space-1); }
+.address .actions { display: flex; gap: var(--space-2); flex: none; }
+.address code { flex: 1 1 240px; min-width: 0; background: var(--surface-2); border-radius: 6px; padding: 4px 6px; user-select: all; }
+/* address builder on the control page */
+.row.stacked { flex-direction: column; align-items: stretch; gap: var(--space-2); padding-top: var(--space-3); padding-bottom: var(--space-3); }
+.row.stacked .title { white-space: normal; }
+.row.stacked .address { margin-top: 0; }
+.row.stacked .address code { padding: 6px 8px; }
+select.popup { font: inherit; min-height: 32px; max-width: 60%; padding: 4px 8px; border-radius: 8px; border: 0.5px solid var(--separator);
+  background: var(--surface-2); color: var(--label); }
+.chips { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+button.chip { min-height: 32px; border-radius: 16px; padding: 4px 14px; background: var(--surface-2); color: var(--label); }
+button.chip[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
+details.more summary { cursor: pointer; min-height: 32px; display: list-item; padding-top: 6px; }
+details.more summary:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+details.more p { margin: var(--space-1) 0 0; }
 code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13px; overflow-wrap: anywhere; }
 
 /* ---- live view ---- */
@@ -123,9 +148,8 @@ body.has-gear #straps > .strap:first-child .strap-head { padding-left: 52px; }
 #settings select { font: inherit; margin-left: auto; }
 #settings input[type="number"]:invalid { border-color: var(--bad); color: var(--bad); }
 body.has-gear .notice { margin-left: 52px; }
+#settings .address code { flex-basis: 0; }     /* the gear menu is narrow: keep the button beside the address */
 #settings .note { font-size: 13px; color: var(--label-2); }
-#settings .address { display: flex; gap: var(--space-2); align-items: center; margin-top: var(--space-1); }
-#settings .address code { flex: 1; background: var(--surface-2); border-radius: 6px; padding: 4px 6px; user-select: all; }
 #settings .actions { display: flex; justify-content: space-between; margin-top: var(--space-2); }
 
 /* large heart rate: scales with its box (works as a small corner overlay and full screen) */

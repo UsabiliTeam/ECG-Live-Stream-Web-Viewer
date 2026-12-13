@@ -2,25 +2,38 @@
 
 Interface (all on the asyncio loop)
     hub = Hub(names, settings, strap_factory=Strap, scan_fn=straps.scan)
+    hub.start()                          start the background work: the bpm watch, and the auto-connect scans if the setting is on
     hub.subscribe(fn) -> unsubscribe()   fn(text) gets every message as a JSON string. A new subscriber first gets the current state:
                                          config, straps, known, scan, then per strap the last config.HISTORY_ECG_S of ECG,
                                          config.HISTORY_BEATS_S of beats, config.HISTORY_ACC_S of ACC and config.HISTORY_RESP_S
                                          of breathing, so a freshly opened view is full at once
     await hub.scan()                     scan for nearby straps; result goes out as a 'scan' message (and is returned)
     hub.connect(address, name)           add a strap and start connecting (idempotent per address); remembers real straps;
-                                         Problem too_many_straps when every colour is taken
+                                         Problem too_many_straps when config.MAX_STRAPS real straps are connected (or, with
+                                         simulated straps, every colour is taken)
     await hub.disconnect(address)        stop and remove a strap; KeyError if unknown
     hub.set_alias(strap_id, alias)       name a strap (connected or remembered); KeyError if unknown, problems.Problem
     hub.set_color(strap_id, index)       colour of a connected strap (0..config.COLORS_N-1); a strap that had it gets the old one
                                          (swap), so connected straps never share a colour; KeyError / Problem
     hub.set_rmssd_window(seconds)        change the setting; recomputes the RMSSD of the stored beats and sends them again
                                          (beats message with replace=true); Problem
+    hub.set_auto_connect(on)             change the setting (bool); on: scan in the background (config.SCAN_S, then a pause of
+                                         config.AUTO_SCAN_PAUSE_S) and connect every Polar H10 found that is not connected yet,
+                                         up to config.MAX_STRAPS.
+                                         A strap disconnected by hand is left alone until it is connected by hand or the setting is
+                                         switched on again. Problem
+    hub.subscribe_bpm(fn) -> unsubscribe()   heart rate feed: fn(names, text), names = the lower-case strap ID and alias (to match
+                                         an address against), text = {"id": alias or strap ID, "bpm": int | null} as JSON.
+                                         One message per accepted beat (the bpm of hrv.Beat, rounded); bpm null once when the strap
+                                         stops streaming, is disconnected, or has no accepted beat for config.BPM_STALE_S.
+                                         A new subscriber first gets one message per connected strap (its last bpm, or null)
     hub.forget(strap_id)                 drop a remembered strap; KeyError if unknown
     hub.add_sim(n)                       add n simulated straps
-    await hub.close()                    stop every strap
+    await hub.close()                    stop the background work and every strap
 
 Messages (JSON objects, field 'type'):
-    config  {rmssd_window_s, rmssd_window_min_s, rmssd_window_max_s}   settings and their range; on subscribe and on change
+    config  {rmssd_window_s, auto_connect, rmssd_window_min_s, rmssd_window_max_s, auto_scan_s}   settings (settings.py), the
+                                         range of the window, and how often auto-connect scans (s); on subscribe and on change
     straps  {straps: [info ...]}        info = strap.info() + alias (str|null) + label (alias, else the device name)
                                          + color (palette index, unique among connected straps); on every change
     known   {known: [{id, alias, address, name, connected}]}    remembered real straps
@@ -35,7 +48,8 @@ Messages (JSON objects, field 'type'):
                                          replace=true: this is the strap's whole beat history (after a setting change), not new beats
     scan    {busy, scanned, seconds, found: [{name, address, rssi, alias}], error: null | {code, params}}
                                          scanned: a scan has finished at least once; seconds: length of one scan (progress bar)
-    error   {id, code, params}           a strap problem worth showing (text: web/i18n.json problem.<code>)
+    error   {id, code, params}           a strap problem worth showing (text: web/i18n.json problem.<code>); also a strap that
+                                         auto-connect could not add because the hub is full (once, until a strap leaves)
 
 Sample numbering (SampleTrack, one for ECG and one for ACC per strap): the H10 stamps each frame with the sensor time of its last sample. Consecutive frames continue the count.
 A gap up to config.MAX_GAP_S advances the count by the missing samples (the display shows a blank stretch of the true length); a
@@ -44,6 +58,7 @@ RR series restart at every gap or reset, so no RR ever spans missing data.
 
 Test: .venv/bin/python -m unittest tests.test_hub
 """
+import asyncio
 import json
 import logging
 import time
@@ -166,6 +181,17 @@ class Hub:
         self._subs = []
         self._scan_state = {"busy": False, "scanned": False, "seconds": config.SCAN_S, "found": [], "error": None}
         self._sim_count = 0
+        self._bpm_subs = []
+        self._bpm = {}              # address -> (monotonic time, bpm) of the last accepted beat, while the strap's bpm counts as live
+        self._auto_task = None
+        self._watch_task = None
+        self._auto_skip = set()     # addresses disconnected by hand: auto-connect leaves them alone
+        self._auto_full_told = False   # auto-connect has said that the hub is full (reset when a strap leaves)
+
+    def start(self):
+        if self._watch_task is None:
+            self._watch_task = asyncio.get_running_loop().create_task(self._watch_bpm(), name="bpm-watch")
+        self._apply_auto()
 
     # ---- subscribers ----
     def subscribe(self, fn):
@@ -190,6 +216,47 @@ class Hub:
                 self._subs.remove(fn)
         return unsubscribe
 
+    def subscribe_bpm(self, fn):
+        self._bpm_subs.append(fn)
+        for address, strap in self.straps.items():
+            live = self._bpm.get(address)
+            names, text = self._bpm_msg(strap, live[1] if live else None)
+            fn(names, text)
+
+        def unsubscribe():
+            if fn in self._bpm_subs:
+                self._bpm_subs.remove(fn)
+        return unsubscribe
+
+    def _bpm_msg(self, strap, bpm):
+        alias = self.names.alias(strap.id)
+        names = {strap.id.lower()} | ({alias.lower()} if alias else set())
+        return names, json.dumps({"id": alias or strap.id, "bpm": bpm}, separators=(",", ":"))
+
+    def _send_bpm(self, strap, bpm):
+        names, text = self._bpm_msg(strap, bpm)
+        for fn in list(self._bpm_subs):
+            try:
+                fn(names, text)
+            except Exception:                                  # one broken client must not stop the others
+                log.exception("bpm subscriber")
+
+    def _bpm_gone(self, strap):
+        """The strap's heart rate is no longer current: say so once."""
+        if self._bpm.pop(strap.address, None) is not None:
+            self._send_bpm(strap, None)
+
+    def check_bpm(self, now):
+        """bpm null for every strap without an accepted beat for config.BPM_STALE_S (now = time.monotonic())."""
+        for address, (t, _bpm) in list(self._bpm.items()):
+            if now - t > config.BPM_STALE_S:
+                self._bpm_gone(self.straps[address])
+
+    async def _watch_bpm(self):
+        while True:
+            await asyncio.sleep(config.BPM_CHECK_S)
+            self.check_bpm(time.monotonic())
+
     def _broadcast(self, text):
         for fn in list(self._subs):
             try:
@@ -198,8 +265,8 @@ class Hub:
                 log.exception("subscriber")
 
     def _config_msg(self):
-        return self._msg("config", **self.settings.as_dict(),
-                         rmssd_window_min_s=config.RMSSD_WINDOW_MIN_S, rmssd_window_max_s=config.RMSSD_WINDOW_MAX_S)
+        return self._msg("config", **self.settings.as_dict(), rmssd_window_min_s=config.RMSSD_WINDOW_MIN_S,
+                         rmssd_window_max_s=config.RMSSD_WINDOW_MAX_S, auto_scan_s=config.SCAN_S + config.AUTO_SCAN_PAUSE_S)
 
     @staticmethod
     def _msg(typ, **data):
@@ -230,6 +297,9 @@ class Hub:
         try:
             found = await self._scan_fn()
             self._set_scan(busy=False, scanned=True, found=self._annotate([f for f in found if f["address"] not in self.straps]))
+        except asyncio.CancelledError:                         # auto-connect switched off or shutdown during its scan
+            self._set_scan(busy=False)
+            raise
         except Exception as e:
             log.warning("scan failed: %r", e)
             self._set_scan(busy=False, scanned=True, found=[], error=straps.describe_scan_error(e).as_dict())
@@ -247,12 +317,13 @@ class Hub:
             raise ValueError("invalid address")
         if not isinstance(name, str) or len(name) > 64:
             raise ValueError("invalid name")
+        self._auto_skip.discard(address)
         if address in self.straps:
             return self.straps[address]
         strap = self._strap_factory(address, name, self)
+        self._add(strap)                                       # first: a strap refused (hub full) is not remembered
         if not strap.simulated:
             self.names.remember(strap.id, address, name)
-        self._add(strap)
         self._set_scan(found=[f for f in self._scan_state["found"] if f["address"] != address])
         self._known_changed()
         return strap
@@ -263,6 +334,8 @@ class Hub:
             self._sim_count += 1
 
     def _add(self, strap):
+        if not strap.simulated and sum(not s.simulated for s in self.straps.values()) >= config.MAX_STRAPS:
+            raise Problem("too_many_straps", max=config.MAX_STRAPS)
         used = {self.names.color(s.id) for s in self.straps.values()}
         if len(used) >= config.COLORS_N:
             raise Problem("too_many_straps", max=config.COLORS_N)
@@ -276,9 +349,12 @@ class Hub:
 
     async def disconnect(self, address):
         strap = self.straps[address]
+        self._auto_skip.add(address)
+        self._bpm_gone(strap)
         await strap.stop()
         del self.straps[address]
         del self._streams[address]
+        self._auto_full_told = False
         self._straps_changed()
         self._known_changed()
 
@@ -313,17 +389,68 @@ class Hub:
             st.set_rmssd_window(self.settings.rmssd_window_s)
             self._broadcast(self._msg("beats", id=self.straps[address].id, beats=list(st.beats), replace=True))
 
+    def set_auto_connect(self, on):
+        self.settings.set_auto_connect(on)
+        if on:
+            self._auto_skip.clear()
+            self._auto_full_told = False
+        self._broadcast(self._config_msg())
+        self._apply_auto()
+
+    def _apply_auto(self):
+        running = self._auto_task is not None and not self._auto_task.done()
+        if self.settings.auto_connect and not running:
+            self._auto_task = asyncio.get_running_loop().create_task(self._auto_run(), name="auto-connect")
+        elif not self.settings.auto_connect and running:
+            self._auto_task.cancel()
+            self._auto_task = None
+
+    async def _auto_run(self):
+        while True:
+            try:
+                await self.auto_round()
+            except Exception:                                  # the background loop must keep running, and say why it stumbled
+                log.exception("auto-connect")
+            await asyncio.sleep(config.AUTO_SCAN_PAUSE_S)
+
+    async def auto_round(self):
+        """One auto-connect step: scan, then connect every strap found that is neither connected nor disconnected by hand."""
+        res = await self.scan()
+        if res["busy"] or res["error"]:                        # a scan started by hand is running / Bluetooth problem (shown)
+            return
+        for f in res["found"]:
+            if f["address"] in self._auto_skip or f["address"] in self.straps:
+                continue
+            try:
+                self.connect(f["address"], f["name"])
+            except Problem as e:                               # hub full: the rest of the list cannot be added either
+                if not self._auto_full_told:                   # said once, not for every strap in the lecture hall
+                    self._auto_full_told = True
+                    self._broadcast(self._msg("error", id=straps.short_id(f["name"], f["address"]), **e.as_dict()))
+                    log.warning("auto-connect %s: %s", f["name"], e)
+                return
+
     def forget(self, strap_id):
         self.names.forget(strap_id)
         self._known_changed()
 
     async def close(self):
+        for task in (self._auto_task, self._watch_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._auto_task = self._watch_task = None
         for address in list(self.straps):
             await self.disconnect(address)
 
     # ---- strap sink ----
     def strap_changed(self, strap):
         if strap.address in self.straps:
+            if strap.state != "streaming":
+                self._bpm_gone(strap)
             self._straps_changed()
 
     def strap_ecg(self, strap, last_ns, samples):
@@ -334,6 +461,11 @@ class Hub:
         self._broadcast(self._msg("ecg", id=strap.id, **msg))
         if beats:
             self._broadcast(self._msg("beats", id=strap.id, beats=beats, replace=False))
+        for b in beats:
+            if b["ok"] and b["bpm"] is not None:
+                bpm = round(b["bpm"])
+                self._bpm[strap.address] = (time.monotonic(), bpm)
+                self._send_bpm(strap, bpm)
 
     def strap_acc(self, strap, last_ns, xyz):
         st = self._streams.get(strap.address)
