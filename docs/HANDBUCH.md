@@ -49,7 +49,7 @@ Schema: **`/<wer>/<darstellung>?optionen`**
 |---|---|
 | `wer` | `all` (alle verbundenen Gurte, in Verbindungsreihenfolge) · eine Kennung (`p1`) · eine Gurt‑ID (`1496B436`, steht auf dem Gurt); Groß‑/Kleinschreibung egal |
 | `darstellung` | `ecg` rohes EKG · `tacho` Tachogramm · `rmssd` RMSSD‑Verlauf · `bpm` große Herzfrequenz · `acc` Beschleunigung X/Y/Z · `resp` Atmung · `all` = `ecg+tacho+rmssd` mit R‑Zacken. Kombinierbar mit `+`, Reihenfolge = von oben nach unten, z. B. `/p1/ecg+bpm` |
-| Optionen | `peaks=1`/`0` (R‑Zacken im EKG; bei `all` an, sonst aus) · `overlay=1` (alle Gurte in einem Plot je Darstellung; sonst je Gurt ein Kasten) · `ecg=8` (s EKG, 2–60) · `tacho=60` (s, 10–900) · `rmssd=300` (s Verlauf, 30–1800) · `acc=30` (s Beschleunigung, 5–60) · `resp=60` (s Atmung, 20–300) · `layout=columns` (Kästen nebeneinander) · `theme=dark`/`light` · `bg=none` (transparent) · `head=0`/`1` (Titelzeile) · `gear=0` (Zahnrad ausblenden) · `lang=de`/`en` (Sprache, sonst wie Browser) |
+| Optionen | `peaks=1`/`0` (R‑Zacken im EKG; bei `all` an, sonst aus) · `overlay=1` (alle Gurte in einem Plot je Darstellung; sonst je Gurt ein Kasten) · `ecg=8` (s EKG, 2–60) · `tacho=60` (s, 10–900) · `rmssd=300` (s Verlauf, 30–1800) · `acc=30` (s Beschleunigung, 5–60) · `resp=60` (s Atmung, 20–300) · `layout=columns` (Kästen nebeneinander) · `theme=dark`/`light` · `bg=none` (transparent) · `head=0`/`1` (Titelzeile) · `gear=0` (Zahnrad ausblenden) · `lang=de`/`en` (Sprache, sonst wie Browser) · `pause=1` (Pause‑Knopf neben dem Zahnrad) |
 
 **Nur die Herzfrequenz (WebSocket):** `ws://localhost:8130/ws/<wer>/bpm`, `wer` wie oben (`all` = alle Gurte über einen
 Socket). Auf der Steuerseite unter „Adressen für Folien und Programme“ Gurt wählen und kopieren. Eine Nachricht pro angenommenem Herzschlag, z. B. `{"id": "p1", "bpm": 72}`: `id` ist die Kennung, ohne Kennung die
@@ -72,6 +72,12 @@ EOF
 `/p1` allein leitet auf `/p1/all` um. `/` ist die Steuerseite (Gurte suchen, verbinden, benennen, trennen; Adressen zusammenstellen: Gurt wählen, Darstellungen antippen, Ansichts‑ und WebSocket‑Adresse kopieren oder öffnen).
 Das Zahnrad schreibt jede Änderung sofort in die Adresse (nur Abweichungen vom Standard); gespeichert wird im Browser nichts, die
 Adresse ist die Einstellung. Ungültige Teile der Adresse werden oben auf der Seite rot genannt.
+
+**Anhalten:** Mit `pause=1` (oder Häkchen „Pause‑Knopf“ im Zahnrad) steht rechts neben dem Zahnrad ein Pause‑Knopf; die
+Leertaste schaltet ebenso. Angehalten bleibt das Bild aller Darstellungen stehen, die Zeitachse endet dann mit „angehalten“ statt
+„jetzt“. Die Daten laufen im Hintergrund weiter ein. „Weiter“ spult in 0,8 s zum aktuellen Stand vor (`CATCHUP_S` in `view.js`), danach
+läuft die Ansicht, als wäre nie angehalten worden. Nach sehr langer Pause (über etwa 80 s) und gleichzeitiger Größenänderung des
+Fensters kann das angehaltene EKG Lücken zeigen: Die Seite hält nur die letzten 90 s EKG.
 
 **Gemeinsame Zeitachse:** Jedes EKG‑Paket trägt die Ankunftszeit am Server; die Seite zeigt Serverzeit minus 1 s. Damit zeigen alle
 Gurte und alle Darstellungen am rechten Rand denselben Moment, auch übereinandergelegt (zwei Gurte am selben Körper: R‑Zacken

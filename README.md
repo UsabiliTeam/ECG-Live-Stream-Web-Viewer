@@ -52,7 +52,7 @@ you mean to.
 |---|---|
 | `who` | `all` · a strap's name (`p1`) · a strap's ID (printed on the strap) |
 | `panels` | `ecg` `tacho` `rmssd` `bpm` `acc` `resp`, joined with `+` (top to bottom), or `all` (= `ecg+tacho+rmssd` with R peaks) |
-| options | `overlay=1` all straps in one plot · `peaks=1` R peaks · `ecg=8`, `tacho=60`, `rmssd=300`, `acc=30`, `resp=60` time windows in s · `layout=columns` · `theme=dark` · `bg=none` transparent · `head=0` · `gear=0` · `lang=de` |
+| options | `overlay=1` all straps in one plot · `peaks=1` R peaks · `ecg=8`, `tacho=60`, `rmssd=300`, `acc=30`, `resp=60` time windows in s · `layout=columns` · `theme=dark` · `bg=none` transparent · `head=0` · `gear=0` · `lang=de` · `pause=1` pause button (Space; resume jumps to now) |
 
 Examples: `/p1/all`, `/all/ecg+resp?overlay=1`, `/p1/bpm?bg=none&theme=dark`.
 

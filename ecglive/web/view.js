@@ -5,6 +5,9 @@
 //   options  peaks=1|0 (R peaks in the ECG)   overlay=1 (all straps in one plot per panel; default: one box per strap)
 //            ecg=8 (s, 2..60)  tacho=60 (s, 10..900)  rmssd=300 (s, 30..1800)  acc=30 (s, 5..60)  resp=60 (s, 20..300)   layout=columns (boxes side by side)
 //            head=0|1 (title line)  theme=light|dark  bg=none (transparent)  gear=0 (hide the gear)  lang=de|en (else the browser's)
+//            pause=1 (a pause button beside the gear; Space toggles it too)
+// Pause: the plots stop being redrawn and keep the picture of that moment (redrawn at that moment only when the size or colours
+// change); data keeps arriving. Resume fast-forwards to the live moment in CATCHUP_S and goes on as if it had never stopped.
 // Time axis: every ECG frame carries the server's arrival time; each strap's sample index is mapped to server time (sliding minimum
 // of arrival - index/fs = lowest-latency estimate) and the page shows server time minus DELAY_S. So all straps and panels share one
 // time axis: R peaks of two straps on one body line up, and the right edge of every panel is the same moment.
@@ -17,6 +20,7 @@ const DELAY_S = 1.0;          // shown moment = server now - this: a frame (0.56
 const CLOCK_SPAN_S = 20;      // sliding window of the clock estimates (follows drift between strap, server and browser clocks)
 const CLOCK_JUMP_S = 0.3;     // a clock estimate further off than this is taken at once, smaller changes are eased in
 const MAX_DT_S = 0.25;        // longest step of one animation frame
+const CATCHUP_S = 0.8;        // resume after a pause: fast-forward to the live moment in this time
 const MIN_GRID_PX = 6;        // narrowest spacing (CSS px) of the fine ECG grid
 const MIN_SPAN_UV = 1200;     // ECG autoscale never zooms in further than this (keeps noise from filling the panel)
 const MIN_SPAN_RR_MS = 150;   // tachogram autoscale minimum span
@@ -127,7 +131,7 @@ class Canvas {
     this.dpr = window.devicePixelRatio || 1;
     this.w = Math.max(1, Math.round(this.el.clientWidth * this.dpr));
     this.h = Math.max(1, Math.round(this.el.clientHeight * this.dpr));
-    if (this.el.width !== this.w || this.el.height !== this.h) { this.el.width = this.w; this.el.height = this.h; }
+    if (this.el.width !== this.w || this.el.height !== this.h) { this.el.width = this.w; this.el.height = this.h; redraw = true; }
   }
   font(px, weight = 400) {
     this.ctx.font = `${weight} ${Math.round(px * this.dpr)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
@@ -263,10 +267,12 @@ class TrendPanel {
     ctx.strokeStyle = col.gridMinor;
     ctx.textAlign = "center";
     const tstep = tickStep(windowS, Math.max(2, Math.min(6, Math.floor(pw / (70 * dpr)))));
+    const paused = pause.at !== null;                                // the right edge is then not 'now'
     for (let s = 0; s <= windowS + 1e-9; s += tstep) {
       const xx = Math.round(x(T - s)) + 0.5;
       ctx.beginPath(); ctx.moveTo(xx, Tp); ctx.lineTo(xx, Tp + ph); ctx.stroke();
-      ctx.fillText(s === 0 ? t("axis.now") : t("axis.ago", { s }), Math.max(L, xx), h - 6 * dpr);
+      ctx.textAlign = s === 0 ? "right" : "center";                 // the right edge's label ends there: never cut off
+      ctx.fillText(s === 0 ? t(paused ? "axis.paused" : "axis.now") : t("axis.ago", { s }), s === 0 ? xx : Math.max(L, xx), h - 6 * dpr);
     }
     ctx.textAlign = "right";
     const vstep = tickStep(hi - lo, Math.max(2, Math.min(8, Math.floor(ph / (28 * dpr)))));
@@ -611,6 +617,7 @@ function readConfig() {
   cfg.bg = choice("bg", ["none"]) || "";
   cfg.gear = choice("gear", ["0", "1"]) !== "0";
   cfg.lang = choice("lang", LANGS) || "";           // i18n.js has already applied it; read here to report a bad value and keep it
+  cfg.pause = choice("pause", ["0", "1"]) === "1";
   return cfg;
 }
 
@@ -628,6 +635,7 @@ function addressOf(c) {
   if (c.bg) q.set("bg", c.bg);
   if (!c.gear) q.set("gear", "0");
   if (c.lang) q.set("lang", c.lang);
+  if (c.pause) q.set("pause", "1");
   const qs = q.toString();
   return `/${c.who}/${preset ? "all" : c.panels.join("+")}${qs ? `?${qs}` : ""}`;
 }
@@ -636,7 +644,10 @@ function applyPageOptions() {
   if (cfg.theme) document.documentElement.dataset.theme = cfg.theme; else delete document.documentElement.dataset.theme;
   document.documentElement.classList.toggle("bare", cfg.bg === "none");
   document.body.classList.toggle("has-gear", cfg.gear);
+  document.body.classList.toggle("has-pause", cfg.pause);
   $("gear").classList.toggle("hidden", !cfg.gear);
+  $("pause").classList.toggle("hidden", !cfg.pause);
+  if (!cfg.pause && pause.at !== null) setPaused(false);    // the button went away: nothing may stay frozen without a way back
   document.title = t("view.title", { who: cfg.who, panels: cfg.panels.map((p) => t(`panel.${p}`)).join(" + ") });
   resolveColors();
 }
@@ -711,7 +722,7 @@ function buildSettings() {
       radio("layout", "columns", t("settings.columns"), cfg.layout === "columns")),
     group(t("settings.windows"), ...Object.entries(WINDOWS).map(([n, w]) => number(n, w)), note),
     group(t("settings.page"), check("head", t("settings.head"), cfg.head), check("bg", t("settings.transparent"), cfg.bg === "none"),
-      themeLabel, langLabel),
+      check("pause", t("settings.pauseButton"), cfg.pause), themeLabel, langLabel),
     group(t("settings.address"), address),
     actions,
   );
@@ -741,6 +752,7 @@ function readSettings() {
   }
   next.head = f.head.checked;
   next.bg = f.bg.checked ? "none" : "";
+  next.pause = f.pause.checked;
   next.theme = f.theme.value;
   next.lang = f.lang.value;
   return next;
@@ -779,12 +791,42 @@ let serverConfig = null;
 let shownKey = "";
 let colors = null;
 let boxes = [];               // [{ids, box, head, panels: [{panel, overlay}]}]
+const pause = { at: null, lag: 0, catchup: 0 };   // at: shown moment while paused (server time); lag: seconds behind live while
+                                                  // fast-forwarding after a resume, shrinking to 0 over catchup seconds
+let redraw = true;            // while paused: draw once more (a canvas was resized, colours or panels changed)
+
+// Pause (true) or resume (false). Resuming fast-forwards from the paused moment to live (pause.lag -> 0 in CATCHUP_S).
+function setPaused(on) {
+  const live = liveMoment();
+  if (on && pause.at === null && live !== null) {
+    pause.at = live - pause.lag;                      // also mid fast-forward: stop at the moment shown
+    pause.lag = 0;
+  } else if (!on && pause.at !== null) {
+    pause.lag = live === null ? 0 : Math.max(0, live - pause.at);
+    pause.catchup = pause.lag;
+    pause.at = null;
+  }
+  const paused = pause.at !== null;
+  redraw = true;                                      // once more: the time axis then says 'paused'
+  const b = $("pause");
+  b.setAttribute("aria-pressed", String(paused));
+  b.textContent = paused ? "▶︎" : "⏸︎";
+  const label = t(paused ? "view.resume" : "view.pause");
+  b.title = label;
+  b.setAttribute("aria-label", label);
+}
+
+// The live shown moment (server time), or null before the server clock is known.
+function liveMoment() {
+  return serverClock.value === null ? null : Date.now() / 1000 - serverClock.value - DELAY_S;
+}
 
 function resolveColors() {
   colors = {
     gridMinor: resolveColor("--grid-minor"), gridMajor: resolveColor("--grid-major"), surface: resolveColor("--surface"),
     label2: resolveColor("--label-2"), label3: resolveColor("--label-3"), noStrap: resolveColor("--label-3"),
   };
+  redraw = true;
   for (const st of straps.values()) st.color = st.info ? resolveColor(colorVar(st.info.color)) : colors.noStrap;
 }
 
@@ -857,6 +899,7 @@ function rebuild() {
     elems.push(messageBox(t("view.noStraps")));
   }
   container.replaceChildren(...elems);
+  redraw = true;
   updateHeads();
 }
 
@@ -978,8 +1021,11 @@ function frame(now) {
   const dt = Math.min(MAX_DT_S, (now - last) / 1000);
   last = now;
   serverClock.step(dt);
-  if (serverClock.value !== null) {
-    const T = Date.now() / 1000 - serverClock.value - DELAY_S;
+  if (pause.lag > 0) pause.lag = Math.max(0, pause.lag - dt * pause.catchup / CATCHUP_S);
+  const live = liveMoment();
+  if (live !== null && (pause.at === null || redraw)) {
+    redraw = false;
+    const T = pause.at ?? live - pause.lag;
     for (const st of straps.values()) {
       st.clock.step(dt);
       st.off = st.clock.value;
@@ -1018,6 +1064,12 @@ function frame(now) {
   applyPageOptions();
   showProblems();
   $("gear").addEventListener("click", () => toggleSettings($("settings").classList.contains("hidden")));
+  setPaused(false);                                   // label and icon
+  $("pause").addEventListener("click", () => setPaused(pause.at === null));
+  document.addEventListener("keydown", (ev) => {
+    const typing = ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement || ev.target instanceof HTMLButtonElement;
+    if (ev.key === " " && cfg.pause && !typing && !ev.repeat) { ev.preventDefault(); setPaused(pause.at === null); }
+  });
   $("settings").addEventListener("input", () => {
     const f = $("settings").elements;
     const none = !PANEL_NAMES.some((p) => f[`panel-${p}`].checked);

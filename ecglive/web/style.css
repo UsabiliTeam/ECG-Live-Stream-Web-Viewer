@@ -114,7 +114,9 @@ body.view { height: 100vh; height: 100dvh; overflow: hidden; display: flex; flex
 #straps.columns { flex-direction: row; }
 .strap { margin: 0; flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); border-radius: var(--radius); overflow: hidden; }
 .strap-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-1) var(--space-5); padding: var(--space-2) var(--space-4) 0; }
-body.has-gear #straps > .strap:first-child .strap-head { padding-left: 52px; }
+/* room for the round buttons top left (gear, pause): 52px for one, 92px for both */
+body.has-gear #straps > .strap:first-child .strap-head, body.has-pause #straps > .strap:first-child .strap-head { padding-left: 52px; }
+body.has-gear.has-pause #straps > .strap:first-child .strap-head { padding-left: 92px; }
 .chip { display: flex; align-items: baseline; gap: var(--space-2); white-space: nowrap; min-width: 0; }
 .chip .dot { align-self: center; }
 .chip .name { font-weight: 600; font-size: 17px; overflow: hidden; text-overflow: ellipsis; }
@@ -135,6 +137,13 @@ body.has-gear #straps > .strap:first-child .strap-head { padding-left: 52px; }
   width: 32px; height: 32px; min-width: 32px; padding: 0; border-radius: 50%; font-size: 18px; line-height: 1;
   background: var(--surface-2); color: var(--label-2); opacity: .45; transition: opacity .15s; }
 #gear:hover, #gear:focus-visible, #gear[aria-expanded="true"] { opacity: 1; }
+/* pause button: beside the gear, or in its place when the gear is hidden; clearly marked while paused */
+#pause { position: fixed; top: calc(env(safe-area-inset-top) + 12px); left: calc(env(safe-area-inset-left) + 12px); z-index: 10;
+  width: 32px; height: 32px; min-width: 32px; padding: 0; border-radius: 50%; font-size: 14px; line-height: 1;
+  background: var(--surface-2); color: var(--label-2); opacity: .45; transition: opacity .15s; }
+body.has-gear #pause { left: calc(env(safe-area-inset-left) + 52px); }
+#pause:hover, #pause:focus-visible { opacity: 1; }
+#pause[aria-pressed="true"] { opacity: 1; background: var(--accent); color: var(--on-accent); }
 #settings { position: fixed; top: calc(env(safe-area-inset-top) + 52px); left: calc(env(safe-area-inset-left) + 12px); z-index: 10;
   width: min(340px, calc(100vw - 24px)); max-height: calc(100dvh - 64px); overflow: auto; padding: var(--space-3) var(--space-4);
   background: var(--surface); border-radius: var(--radius); box-shadow: 0 8px 32px rgba(0, 0, 0, .25); border: 0.5px solid var(--separator); font-size: 15px; }
@@ -147,7 +156,8 @@ body.has-gear #straps > .strap:first-child .strap-head { padding-left: 52px; }
   background: var(--surface-2); color: var(--label); }
 #settings select { font: inherit; margin-left: auto; }
 #settings input[type="number"]:invalid { border-color: var(--bad); color: var(--bad); }
-body.has-gear .notice { margin-left: 52px; }
+body.has-gear .notice, body.has-pause .notice { margin-left: 52px; }
+body.has-gear.has-pause .notice { margin-left: 92px; }
 #settings .address code { flex-basis: 0; }     /* the gear menu is narrow: keep the button beside the address */
 #settings .note { font-size: 13px; color: var(--label-2); }
 #settings .actions { display: flex; justify-content: space-between; margin-top: var(--space-2); }
